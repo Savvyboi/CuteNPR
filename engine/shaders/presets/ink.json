@@ -37,11 +37,11 @@
       "params": {
         "light_group": "",
         "cel_bands": 3.0,
-        "cel_smoothness": 0.015,
-        "ambient_color": [0.22, 0.22, 0.20, 0.65],
-        "cast_shadow_tint": [0.45, 0.44, 0.48, 1.0],
-        "rim_boost": 0.65,
-        "specular_boost": 0.4,
+        "cel_smoothness": 0.02,
+        "ambient_color": [0.20, 0.20, 0.18, 0.60],
+        "cast_shadow_tint": [0.42, 0.42, 0.46, 1.0],
+        "rim_boost": 0.60,
+        "specular_boost": 0.35,
         "cast_shadow_strength": 1.0
       }
     },
@@ -53,9 +53,9 @@
       "params": {
         "mode": "hatching",
         "radius": 2.0,
-        "strength": 0.92,
-        "scale": 14.0,
-        "paper_tint": [0.95, 0.92, 0.85, 1.0]
+        "strength": 0.90,
+        "scale": 10.0,
+        "paper_tint": [0.96, 0.92, 0.84, 1.0]
       }
     },
     {
@@ -64,11 +64,11 @@
       "inputs": { "color": "hatched" },
       "outputs": { "color": "outlined", "edge_mask": "edges" },
       "params": {
-        "line_thickness": 1.75,
-        "depth_threshold": 0.10,
-        "normal_threshold": 0.45,
-        "id_weight": 1.0,
-        "outline_color": [0.04, 0.03, 0.03, 0.98]
+        "line_thickness": 1.65,
+        "depth_threshold": 0.12,
+        "normal_threshold": 0.50,
+        "id_weight": 0.95,
+        "outline_color": [0.05, 0.04, 0.04, 0.96]
       }
     },
     {
@@ -89,10 +89,10 @@
   "final_output": "final",
   "aovs": {
     "Combined": "final",
-    "NPR_Albedo": "g_albedo",
-    "NPR_Normal": "g_normal",
-    "NPR_Depth": "g_depth",
-    "NPR_Edges": "edges",
-    "NPR_ShadowMask": "shadow_mask"
+    "CuteNPR_Albedo": "g_albedo",
+    "CuteNPR_Normal": "g_normal",
+    "CuteNPR_Depth": "g_depth",
+    "CuteNPR_Edges": "edges",
+    "CuteNPR_ShadowMask": "shadow_mask"
   }
 }

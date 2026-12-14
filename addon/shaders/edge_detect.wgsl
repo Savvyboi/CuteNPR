@@ -59,9 +59,10 @@ fn fs_main(in: VsOut) -> EdgeOut {
     let base = textureLoad(input_color, c, 0);
     let center_d = load_depth_lin(c, dims);
 
-    // Distance-compensated kernel offset
-    let dist_comp = clamp(4.0 / max(center_d, 1.0), 0.75, 1.8);
-    let step_px = max(1, i32(round(params.line_thickness * dist_comp)));
+    // Distance- and resolution-compensated kernel offset
+    let res_scale = clamp(cam.resolution_info.y / 480.0, 0.5, 2.5);
+    let dist_comp = clamp(4.0 / max(center_d, 1.0), 0.75, 1.5);
+    let step_px = max(1, i32(round(params.line_thickness * dist_comp * res_scale)));
 
     let d_tl = load_depth_lin(c + vec2<i32>(-step_px, -step_px), dims);
     let d_t  = load_depth_lin(c + vec2<i32>(0, -step_px), dims);

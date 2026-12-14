@@ -59,9 +59,10 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec
         n = -n;
     }
     let v = normalize(-in.view_pos);
-    let fresnel = pow(1.0 - max(dot(n, v), 0.0), 2.5);
-    let rim = smoothstep(0.45, 0.65, fresnel);
-    let lit = base_rgb * (0.65 + 0.35 * max(n.y, 0.0)) + mat.rim_color.rgb * rim * 0.6;
-    let out_alpha = clamp(base_alpha + rim * 0.35, 0.05, 0.95);
+    let fresnel = pow(1.0 - max(dot(n, v), 0.0), 2.2);
+    let rim = smoothstep(0.32, 0.65, fresnel);
+    let glint = smoothstep(0.88, 0.96, max(dot(reflect(-v, n), normalize(vec3<f32>(0.4, 0.7, 0.5))), 0.0));
+    let lit = base_rgb * (0.72 + 0.28 * max(n.y, 0.0)) + mat.rim_color.rgb * (rim * 0.7 + glint * 0.65);
+    let out_alpha = clamp(base_alpha + rim * 0.35 + glint * 0.25, 0.05, 0.96);
     return vec4<f32>(lit, out_alpha);
 }

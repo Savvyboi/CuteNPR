@@ -10,7 +10,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-from .daemon import NPRDaemonClient
+from .daemon import CuteNPRDaemonClient
 
 
 def _mat4_col_major(mat) -> list[float]:
@@ -43,28 +43,65 @@ class SceneSynchronizer:
 
     def sync(
         self,
-        daemon: NPRDaemonClient,
+        daemon: CuteNPRDaemonClient,
         depsgraph,
         width: int,
         height: int,
         region_3d=None,
+        space_data=None,
         jitter_xy: tuple[float, float] = (0.0, 0.0),
     ) -> None:
         if daemon.needs_full_sync:
             self.clear_caches()
             daemon.needs_full_sync = False
 
-        self._sync_camera(daemon, depsgraph, width, height, region_3d, jitter_xy)
+        self._sync_camera(
+            daemon, depsgraph, width, height, region_3d, space_data, jitter_xy
+        )
         self._sync_lights(daemon, depsgraph)
         self._sync_objects_and_materials(daemon, depsgraph)
 
+    def _extract_world_bg(self, scene) -> list[float]:
+        rgb = [0.22, 0.28, 0.38]
+        world = getattr(scene, "world", None)
+        if world is not None:
+            nt = getattr(world, "node_tree", None)
+            found = False
+            if nt is not None:
+                for node in nt.nodes:
+                    if node.type == "OUTPUT_WORLD":
+                        bg_sock = node.inputs.get("Surface")
+                        if bg_sock is not None and bg_sock.is_linked:
+                            src = bg_sock.links[0].from_node
+                            if src.type == "BACKGROUND":
+                                col_inp = src.inputs.get("Color")
+                                str_inp = src.inputs.get("Strength")
+                                strength = float(str_inp.default_value) if str_inp is not None else 1.0
+                                if col_inp is not None and not col_inp.is_linked:
+                                    c = col_inp.default_value
+                                    rgb = [
+                                        float(c[0]) * strength,
+                                        float(c[1]) * strength,
+                                        float(c[2]) * strength,
+                                    ]
+                                    found = True
+                                    break
+            if not found:
+                wc = getattr(world, "color", None)
+                if wc is not None:
+                    rgb = [float(wc[0]), float(wc[1]), float(wc[2])]
+
+        alpha = 0.0 if getattr(scene.render, "film_transparent", False) else 1.0
+        return [rgb[0], rgb[1], rgb[2], alpha]
+
     def _sync_camera(
         self,
-        daemon: NPRDaemonClient,
+        daemon: CuteNPRDaemonClient,
         depsgraph,
         width: int,
         height: int,
         region_3d,
+        space_data,
         jitter_xy: tuple[float, float],
     ) -> None:
         scene = depsgraph.scene
@@ -72,8 +109,8 @@ class SceneSynchronizer:
             view_mat = region_3d.view_matrix
             proj_mat = region_3d.window_matrix
             is_ortho = region_3d.view_perspective == "ORTHO"
-            near = 0.05
-            far = 1000.0
+            near = float(getattr(space_data, "clip_start", 0.05))
+            far = float(getattr(space_data, "clip_end", 1000.0))
             if scene.camera and region_3d.view_perspective == "CAMERA":
                 cam_data = scene.camera.data
                 near = float(cam_data.clip_start)
@@ -109,10 +146,11 @@ class SceneSynchronizer:
                 "far": far,
                 "is_ortho": bool(is_ortho),
                 "jitter_xy": [float(jitter_xy[0]), float(jitter_xy[1])],
+                "world_bg": self._extract_world_bg(scene),
             }
         )
 
-    def _sync_lights(self, daemon: NPRDaemonClient, depsgraph) -> None:
+    def _sync_lights(self, daemon: CuteNPRDaemonClient, depsgraph) -> None:
         lights_payload: list[dict[str, Any]] = []
         for inst in depsgraph.object_instances:
             obj = inst.object
@@ -156,7 +194,7 @@ class SceneSynchronizer:
             daemon.request({"type": "UpdateLights", "lights": lights_payload})
             self._last_lights_hash = digest
 
-    def _sync_objects_and_materials(self, daemon: NPRDaemonClient, depsgraph) -> None:
+    def _sync_objects_and_materials(self, daemon: CuteNPRDaemonClient, depsgraph) -> None:
         instances_payload: list[dict[str, Any]] = []
         seen_materials: set[int] = set()
         seen_meshes: set[int] = set()
@@ -173,8 +211,11 @@ class SceneSynchronizer:
             obj_eval = obj.evaluated_get(depsgraph)
             mesh = None
             try:
-                mesh = obj_eval.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
-                if mesh is None or len(mesh.vertices) == 0:
+                try:
+                    mesh = obj_eval.to_mesh(preserve_all_data_layers=True, depsgraph=depsgraph)
+                except RuntimeError:
+                    mesh = None
+                if mesh is None or len(mesh.vertices) == 0 or len(mesh.polygons) == 0:
                     continue
                 mesh.calc_loop_triangles()
                 n_tris = len(mesh.loop_triangles)
@@ -266,7 +307,7 @@ class SceneSynchronizer:
                             )
                             self._mesh_hashes[sub_mesh_id] = geo_hash
 
-                    rand_id = getattr(inst, "random_id", inst_idx + 1)
+                    rand_id = getattr(inst, "random_id", 0) or ((inst_idx + 1) * 2654435761)
                     obj_id = ((obj.as_pointer() ^ rand_id ^ (m_idx_int * 31)) & 0xFFFFFFFF) or 1
                     instances_payload.append(
                         {
@@ -287,7 +328,7 @@ class SceneSynchronizer:
             daemon.request({"type": "UpdateInstances", "instances": instances_payload})
             self._last_instances_hash = inst_digest
 
-    def _sync_material(self, daemon: NPRDaemonClient, mat, mat_id: int) -> None:
+    def _sync_material(self, daemon: CuteNPRDaemonClient, mat, mat_id: int) -> None:
         extracted = self._extract_principled_material(mat)
         tex_id = None
         img = extracted.pop("image", None)
@@ -305,20 +346,36 @@ class SceneSynchronizer:
             daemon.request(payload)
             self._material_hashes[mat_id] = digest
 
-    def _sync_image_texture(self, daemon: NPRDaemonClient, image) -> int | None:
+    def _sync_image_texture(self, daemon: CuteNPRDaemonClient, image) -> int | None:
+        if not getattr(image, "has_data", True):
+            try:
+                image.update()
+            except Exception:
+                return None
         w, h = int(image.size[0]), int(image.size[1])
         if w <= 0 or h <= 0:
             return None
         tex_id = int(image.as_pointer()) & 0x7FFFFFFFFFFFFFFF
-        n_floats = w * h * 4
-        if len(image.pixels) != n_floats:
+        channels = int(getattr(image, "channels", 4) or 4)
+        n_expected = w * h * channels
+        n_actual = len(image.pixels)
+        if n_actual == 0 or (n_actual != n_expected and n_actual != w * h * 4):
             return None
-        pixels = np.empty(n_floats, dtype=np.float32)
+        pixels = np.empty(n_actual, dtype=np.float32)
         image.pixels.foreach_get(pixels)
+        if n_actual == w * h * 4:
+            arr = pixels.reshape(h, w, 4)
+        elif channels == 3:
+            rgb = pixels.reshape(h, w, 3)
+            arr = np.concatenate([rgb, np.ones((h, w, 1), dtype=np.float32)], axis=2)
+        elif channels == 1:
+            g = pixels.reshape(h, w, 1)
+            arr = np.concatenate([g, g, g, np.ones((h, w, 1), dtype=np.float32)], axis=2)
+        else:
+            return None
+
         # Blender Image.pixels is bottom-up; flip vertically to standard top-down GPU texture.
-        rgba_u8 = np.clip(np.flipud(pixels.reshape(h, w, 4)) * 255.0 + 0.5, 0.0, 255.0).astype(
-            np.uint8
-        )
+        rgba_u8 = np.clip(np.flipud(arr) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
         raw_bytes = np.ascontiguousarray(rgba_u8).tobytes()
         tex_hash = _fast_hash64(raw_bytes) ^ ((w << 16) | h)
         if self._texture_hashes.get(tex_id) != tex_hash:
@@ -354,7 +411,9 @@ class SceneSynchronizer:
 
             nt = getattr(mat, "node_tree", None)
             if nt is not None:
-                shader_node = self._find_primary_shader_node(nt)
+                shader_node, has_transparent_mix = self._find_primary_shader_node(nt)
+                if has_transparent_mix:
+                    alpha_mode = "clip"
                 if shader_node is not None:
                     stype = shader_node.type
                     if stype == "BSDF_PRINCIPLED":
@@ -411,7 +470,6 @@ class SceneSynchronizer:
                         if s_inp is not None:
                             emission_strength = float(s_inp.default_value)
 
-            # Determine alpha mode from Blender material settings & alpha values
             surface_method = getattr(mat, "surface_render_method", None)
             blend_method = getattr(mat, "blend_method", None)
             if alpha < 0.995:
@@ -419,26 +477,23 @@ class SceneSynchronizer:
                     alpha_mode = "blend"
                 elif alpha_mode == "opaque":
                     alpha_mode = "blend"
-            elif surface_method == "BLENDED":
+            elif surface_method == "BLENDED" or blend_method == "BLEND":
                 alpha_mode = "blend"
             elif blend_method == "CLIP":
                 alpha_mode = "clip"
                 alpha_clip_threshold = float(getattr(mat, "alpha_threshold", 0.5))
 
-            if getattr(mat, "use_backface_culling", False) is False and alpha_mode == "opaque":
-                pass
-
-        # Optional per-material NPR overrides
-        npr_mat = getattr(mat, "npr_material", None) if mat is not None else None
+        # Optional per-material CuteNPR overrides
+        npr_mat = getattr(mat, "cutenpr_material", None) if mat is not None else None
         ramp_params = {
-            "shadow_tint": [0.42, 0.45, 0.58, 1.0],
+            "shadow_tint": [0.44, 0.48, 0.64, 1.0],
             "rim_color": [1.0, 0.96, 0.88, 1.0],
-            "rim_threshold": 0.65,
-            "rim_intensity": 0.35,
+            "rim_threshold": 0.68,
+            "rim_intensity": 0.32,
             "specular_threshold": 0.92,
-            "specular_intensity": 0.45,
+            "specular_intensity": 0.40,
             "cel_bands": 2,
-            "cel_smoothness": 0.04,
+            "cel_smoothness": 0.03,
             "outline_color": [0.06, 0.05, 0.08, 1.0],
         }
         custom_wgsl_path = None
@@ -471,7 +526,7 @@ class SceneSynchronizer:
             "image": image,
         }
 
-    def _find_primary_shader_node(self, node_tree):
+    def _find_primary_shader_node(self, node_tree) -> tuple[Any, bool]:
         out_node = None
         for n in node_tree.nodes:
             if n.type == "OUTPUT_MATERIAL":
@@ -481,26 +536,35 @@ class SceneSynchronizer:
                 if out_node is None:
                     out_node = n
         if out_node is None:
-            return None
+            return None, False
         surf = out_node.inputs.get("Surface")
         if surf is None or not surf.is_linked:
-            return None
+            return None, False
         return self._unwrap_mix_shader(surf.links[0].from_node, depth=0)
 
-    def _unwrap_mix_shader(self, node, depth: int):
+    def _unwrap_mix_shader(self, node, depth: int) -> tuple[Any, bool]:
         if node is None or depth > 6:
-            return None
+            return None, False
         if node.type == "MIX_SHADER":
+            in1 = node.inputs[1].links[0].from_node if node.inputs[1].is_linked else None
+            in2 = node.inputs[2].links[0].from_node if node.inputs[2].is_linked else None
+            t1 = in1.type if in1 is not None else None
+            t2 = in2.type if in2 is not None else None
+            if t1 == "BSDF_TRANSPARENT" and in2 is not None:
+                res, _ = self._unwrap_mix_shader(in2, depth + 1)
+                return res, True
+            if t2 == "BSDF_TRANSPARENT" and in1 is not None:
+                res, _ = self._unwrap_mix_shader(in1, depth + 1)
+                return res, True
             fac = node.inputs[0].default_value
-            idx = 2 if fac >= 0.5 else 1
-            inp = node.inputs[idx]
-            if inp.is_linked:
-                return self._unwrap_mix_shader(inp.links[0].from_node, depth + 1)
-            other = node.inputs[1 if idx == 2 else 2]
-            if other.is_linked:
-                return self._unwrap_mix_shader(other.links[0].from_node, depth + 1)
-            return None
-        return node
+            primary = in2 if fac >= 0.5 else in1
+            fallback = in1 if fac >= 0.5 else in2
+            if primary is not None:
+                return self._unwrap_mix_shader(primary, depth + 1)
+            if fallback is not None:
+                return self._unwrap_mix_shader(fallback, depth + 1)
+            return None, False
+        return node, False
 
     def _trace_color_input(self, socket, depth: int = 0) -> tuple[list[float] | None, Any]:
         if socket is None:
@@ -527,15 +591,25 @@ class SceneSynchronizer:
             out_col = node.outputs[0].default_value
             return [float(out_col[0]), float(out_col[1]), float(out_col[2]), float(out_col[3])], None
         if node.type in {"MIX", "MIX_RGB"}:
-            # Blender 4+/5.x Mix node uses inputs[6] (A) & inputs[7] (B) for RGBA
-            for name in ("A", "Color1", "B", "Color2"):
-                inp = node.inputs.get(name)
-                if inp is not None:
-                    col, img = self._trace_color_input(inp, depth + 1)
-                    if img is not None or col is not None:
-                        return col, img
+            # Blender 4+/5.x Mix node shares names 'A'/'B' across disabled VALUE/VECTOR/RGBA sockets;
+            # filter explicitly to enabled RGBA inputs!
+            rgba_inputs = [inp for inp in node.inputs if inp.type == "RGBA" and inp.enabled]
+            if not rgba_inputs:
+                rgba_inputs = [inp for inp in node.inputs if inp.name in {"Color1", "Color2"}]
+            if len(rgba_inputs) >= 2:
+                fac_inp = node.inputs.get("Factor") or node.inputs.get("Fac")
+                fac = float(fac_inp.default_value) if (fac_inp is not None and not fac_inp.is_linked) else 0.5
+                c_a, img_a = self._trace_color_input(rgba_inputs[0], depth + 1)
+                c_b, img_b = self._trace_color_input(rgba_inputs[1], depth + 1)
+                if img_a is not None or img_b is not None:
+                    return (c_a or c_b), (img_a if img_a is not None else img_b)
+                if c_a is not None and c_b is not None:
+                    mixed = [c_a[i] * (1.0 - fac) + c_b[i] * fac for i in range(4)]
+                    return mixed, None
+                if c_a is not None or c_b is not None:
+                    return (c_a or c_b), None
         for inp in node.inputs:
-            if inp.type in {"RGBA", "VECTOR", "VALUE"} and inp.is_linked:
+            if inp.enabled and inp.type in {"RGBA", "VECTOR", "VALUE"} and inp.is_linked:
                 col, img = self._trace_color_input(inp, depth + 1)
                 if img is not None or col is not None:
                     return col, img

@@ -23,6 +23,7 @@ pub struct CameraUniform {
     pub camera_pos: [f32; 4],
     pub near_far_ortho_jitter: [f32; 4],
     pub resolution_info: [f32; 4],
+    pub world_bg: [f32; 4],
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +34,7 @@ pub struct CameraState {
     pub far: f32,
     pub is_ortho: bool,
     pub jitter_xy: [f32; 2],
+    pub world_bg: [f32; 4],
     pub prev_unjittered_view_proj: Option<Mat4>,
 }
 
@@ -47,6 +49,7 @@ impl Default for CameraState {
             far: 100.0,
             is_ortho: false,
             jitter_xy: [0.0, 0.0],
+            world_bg: [0.22, 0.28, 0.38, 1.0],
             prev_unjittered_view_proj: None,
         }
     }
@@ -61,6 +64,7 @@ impl CameraState {
         far: f32,
         is_ortho: bool,
         jitter_xy: [f32; 2],
+        world_bg: [f32; 4],
     ) {
         self.view = Mat4::from_cols_array(&view_mat4);
         self.proj_gl = Mat4::from_cols_array(&proj_mat4);
@@ -68,6 +72,7 @@ impl CameraState {
         self.far = far.max(self.near + 1e-3);
         self.is_ortho = is_ortho;
         self.jitter_xy = jitter_xy;
+        self.world_bg = world_bg;
     }
 
     pub fn build_uniform(&self, width: u32, height: u32, jitter_ndc: [f32; 2]) -> CameraUniform {
@@ -104,6 +109,7 @@ impl CameraState {
                 1.0 / (width.max(1) as f32),
                 1.0 / (height.max(1) as f32),
             ],
+            world_bg: self.world_bg,
         }
     }
 

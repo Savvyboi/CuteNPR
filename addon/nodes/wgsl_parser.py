@@ -114,7 +114,7 @@ def _slug(text: str) -> str:
 def _build_blender_node_class(spec: WgslNodeSpec):
     import bpy
 
-    bl_idname = f"NPRCustomWGSL_{_slug(spec.wgsl_path.stem)}"
+    bl_idname = f"CuteNPRCustomWGSL_{_slug(spec.wgsl_path.stem)}"
     annotations: dict[str, Any] = {}
 
     for p in spec.params:
@@ -157,8 +157,8 @@ def _build_blender_node_class(spec: WgslNodeSpec):
     rel_path = spec.rel_path
 
     def init(self, context):
-        self.inputs.new("NPRTextureSocket", "Color")
-        self.outputs.new("NPRTextureSocket", "Color")
+        self.inputs.new("CuteNPRTextureSocket", "Color")
+        self.outputs.new("CuteNPRTextureSocket", "Color")
 
     def draw_buttons(self, context, layout):
         for pname in param_names:
@@ -196,7 +196,7 @@ def _build_blender_node_class(spec: WgslNodeSpec):
         "init": init,
         "draw_buttons": draw_buttons,
         "to_pass_dict": to_pass_dict,
-        "poll": classmethod(lambda cls, ntree: ntree.bl_idname == "NPRRenderGraphTree"),
+        "poll": classmethod(lambda cls, ntree: ntree.bl_idname == "CuteNPRRenderGraphTree"),
     }
     return type(bl_idname, (bpy.types.Node,), cls_dict)
 

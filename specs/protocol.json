@@ -150,7 +150,8 @@
             "near": { "type": "number" },
             "far": { "type": "number" },
             "is_ortho": { "type": "boolean" },
-            "jitter_xy": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+            "jitter_xy": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+            "world_bg": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
           }
         },
         {

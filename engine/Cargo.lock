@@ -154,6 +154,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cutenpr-engine"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "interprocess",
+ "naga",
+ "notify",
+ "pollster",
+ "rmp-serde",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "shared_memory",
+ "wgpu",
+]
+
+[[package]]
 name = "doctest-file"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -675,24 +693,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "585d3cb5e12e01aed9e8a1f70d5c6b5e86fe2a6e48fc8cd0b3e0b8df6f6eb174"
 dependencies = [
  "instant",
-]
-
-[[package]]
-name = "npr-engine"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
- "interprocess",
- "naga",
- "notify",
- "pollster",
- "rmp-serde",
- "serde",
- "serde_bytes",
- "serde_json",
- "shared_memory",
- "wgpu",
 ]
 
 [[package]]

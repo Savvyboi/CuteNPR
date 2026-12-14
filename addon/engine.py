@@ -1,9 +1,8 @@
-"""Blender RenderEngine integration for the decoupled Rust/wgpu NPR sidecar."""
+"""Blender RenderEngine integration for the decoupled Rust/wgpu CuteNPR sidecar."""
 
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any
 
 import blf
@@ -19,7 +18,7 @@ from .sync import SceneSynchronizer
 
 def build_active_graph_dict(scene) -> dict[str, Any]:
     """Build the active Render Graph dict from preset JSON or custom NodeTree."""
-    settings = getattr(scene, "npr_settings", None)
+    settings = getattr(scene, "cutenpr_settings", None)
     preset = getattr(settings, "preset", "anime") if settings is not None else "anime"
     use_taa = bool(getattr(settings, "use_taa", True)) if settings is not None else True
 
@@ -38,7 +37,6 @@ def build_active_graph_dict(scene) -> dict[str, Any]:
         if p.get("kind") == "taa":
             p["enabled"] = use_taa
             if not use_taa:
-                # Route final_output directly to taa's input if TAA is disabled
                 in_col = p.get("inputs", {}).get("color")
                 out_col = p.get("outputs", {}).get("color")
                 if in_col and out_col and graph.get("final_output") == out_col:
@@ -50,14 +48,14 @@ def build_active_graph_dict(scene) -> dict[str, Any]:
 
 
 def _aov_pass_info(aov_name: str) -> tuple[int, str, str]:
-    if aov_name == "NPR_Normal":
+    if aov_name in {"CuteNPR_Normal", "NPR_Normal"}:
         return (4, "RGBA", "VECTOR")
     return (4, "RGBA", "COLOR")
 
 
-class NPRRenderEngine(bpy.types.RenderEngine):
-    bl_idname = "NPR_ENGINE"
-    bl_label = "NPR Render Engine"
+class CuteNPRRenderEngine(bpy.types.RenderEngine):
+    bl_idname = "CUTE_NPR"
+    bl_label = "CuteNPR"
     bl_use_preview = False
     bl_use_shading_nodes_custom = False
 
@@ -66,7 +64,6 @@ class NPRRenderEngine(bpy.types.RenderEngine):
         self._frame_id = 0
         self._gpu_tex: gpu.types.GPUTexture | None = None
         self._sync = SceneSynchronizer()
-        self._last_graph_json: str = ""
 
     def update_render_passes(self, scene=None, renderlayer=None):
         if scene is None:
@@ -83,11 +80,11 @@ class NPRRenderEngine(bpy.types.RenderEngine):
     def _ensure_graph_synced(self, daemon, scene) -> list[str]:
         graph = build_active_graph_dict(scene)
         graph_json = json.dumps(graph, sort_keys=True)
-        if daemon.needs_full_sync or graph_json != self._last_graph_json:
+        if daemon.needs_full_sync or graph_json != daemon.last_graph_json:
             resp = daemon.request({"type": "SetRenderGraph", "graph_json": graph_json})
             if not resp.get("ok", False):
                 daemon.status_banner = f"RenderGraph Error: {resp.get('message')}"
-            self._last_graph_json = graph_json
+            daemon.last_graph_json = graph_json
         aovs = list(graph.get("aovs", {"Combined": "final"}).keys())
         if "Combined" not in aovs:
             aovs.insert(0, "Combined")
@@ -108,14 +105,12 @@ class NPRRenderEngine(bpy.types.RenderEngine):
         daemon = get_daemon()
         for attempt in range(2):
             try:
-                requested_aovs = self._ensure_graph_synced(daemon, scene)
-                max_aovs = max(8, len(requested_aovs))
+                graph = build_active_graph_dict(scene)
+                max_aovs = max(8, len(graph.get("aovs", {})) + 1)
                 daemon.ensure_session(
                     width, height, pixel_format="rgba32f", max_aovs=max_aovs
                 )
-                # Re-push graph if ensure_session started a fresh sidecar
-                if daemon.needs_full_sync:
-                    requested_aovs = self._ensure_graph_synced(daemon, scene)
+                requested_aovs = self._ensure_graph_synced(daemon, scene)
                 self._sync.sync(daemon, depsgraph, width, height, region_3d=None)
                 self._frame_id += 1
                 resp = daemon.render_frame(
@@ -135,16 +130,18 @@ class NPRRenderEngine(bpy.types.RenderEngine):
                     if rpass is None:
                         continue
                     raw_view = daemon.read_aov_view(int(offsets[aov_name]), byte_len)
-                    arr = np.frombuffer(raw_view, dtype="<f4").copy()
-                    raw_view.release()
+                    try:
+                        arr = np.frombuffer(raw_view, dtype="<f4").copy()
+                    finally:
+                        raw_view.release()
                     rpass.rect.foreach_set(arr)
                 self.end_result(result)
                 return
             except (BrokenPipeError, EOFError, OSError) as exc:
-                self._last_graph_json = ""
+                daemon.last_graph_json = ""
                 if attempt == 0:
                     continue
-                self.report({"ERROR"}, f"NPR Engine render failed: {exc}")
+                self.report({"ERROR"}, f"CuteNPR render failed: {exc}")
                 return
 
     def view_update(self, context, depsgraph):
@@ -168,6 +165,7 @@ class NPRRenderEngine(bpy.types.RenderEngine):
                 width,
                 height,
                 region_3d=context.region_data,
+                space_data=getattr(context, "space_data", None),
             )
             self._frame_id += 1
             resp = daemon.render_frame(
@@ -179,9 +177,10 @@ class NPRRenderEngine(bpy.types.RenderEngine):
             combined_offset = int(offsets.get("Combined", 0))
             byte_len = width * height * 4
             raw_view = daemon.read_aov_view(combined_offset, byte_len)
-
-            buf = gpu.types.Buffer("UBYTE", byte_len, raw_view)
-            raw_view.release()
+            try:
+                buf = gpu.types.Buffer("UBYTE", byte_len, raw_view)
+            finally:
+                raw_view.release()
             self._gpu_tex = gpu.types.GPUTexture((width, height), format="RGBA8", data=buf)
 
             shader = gpu.shader.from_builtin("IMAGE")
@@ -193,15 +192,16 @@ class NPRRenderEngine(bpy.types.RenderEngine):
                     "texCoord": ((0, 0), (1, 0), (1, 1), (0, 1)),
                 },
             )
+            gpu.state.depth_test_set("NONE")
             gpu.state.blend_set("NONE")
             shader.bind()
             shader.uniform_sampler("image", self._gpu_tex)
             batch.draw(shader)
         except (BrokenPipeError, EOFError, OSError):
-            self._last_graph_json = ""
+            daemon.last_graph_json = ""
             self.tag_redraw()
         except Exception as exc:
-            daemon.status_banner = f"NPR Viewport Error: {exc}"
+            daemon.status_banner = f"CuteNPR Viewport Error: {exc}"
 
         if daemon.status_banner:
             self._draw_banner(width, height, daemon.status_banner)

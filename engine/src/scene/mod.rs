@@ -51,6 +51,7 @@ pub struct GpuMesh {
 
 pub struct GpuTexture {
     pub hash: u64,
+    #[allow(dead_code)]
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
 }
@@ -96,6 +97,7 @@ pub struct MaterialEntry {
     pub gpu: MaterialGpu,
     pub alpha_mode: AlphaMode,
     pub texture_id: Option<u64>,
+    #[allow(dead_code)]
     pub custom_wgsl_path: Option<String>,
 }
 

@@ -21,7 +21,7 @@ if "addon" not in sys.modules:
     sys.modules["addon"] = pkg
 
 from addon import _msgpack  # noqa: E402
-from addon.daemon import NPRDaemonClient, resolve_binary_path  # noqa: E402
+from addon.daemon import CuteNPRDaemonClient, resolve_binary_path  # noqa: E402
 
 
 def test_msgpack_roundtrip() -> None:
@@ -46,7 +46,7 @@ def test_sidecar_gradient_and_crash_recovery() -> None:
     bin_path = resolve_binary_path()
     assert bin_path.is_file(), f"Missing binary: {bin_path}"
 
-    daemon = NPRDaemonClient()
+    daemon = CuteNPRDaemonClient()
     try:
         # 1. RGBA8 session + frame
         daemon.ensure_session(128, 96, pixel_format="rgba8", max_aovs=4)
@@ -131,7 +131,7 @@ sys.path.insert(0, {repr(str(REPO_ROOT))})
 import addon
 addon.register()
 scene = bpy.context.scene
-scene.render.engine = 'NPR_ENGINE'
+scene.render.engine = 'CUTE_NPR'
 scene.render.resolution_x = 128
 scene.render.resolution_y = 96
 scene.render.resolution_percentage = 100

@@ -12,12 +12,16 @@ pub struct GBufferPass {
 pub struct GBufferTargets {
     pub albedo: wgpu::Texture,
     pub albedo_view: wgpu::TextureView,
+    #[allow(dead_code)]
     pub normal: wgpu::Texture,
     pub normal_view: wgpu::TextureView,
+    #[allow(dead_code)]
     pub ids: wgpu::Texture,
     pub ids_view: wgpu::TextureView,
+    #[allow(dead_code)]
     pub motion: wgpu::Texture,
     pub motion_view: wgpu::TextureView,
+    #[allow(dead_code)]
     pub depth: wgpu::Texture,
     pub depth_view: wgpu::TextureView,
     pub width: u32,

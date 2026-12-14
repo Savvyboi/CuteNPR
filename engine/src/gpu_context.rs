@@ -47,7 +47,9 @@ struct GradientParams {
 }
 
 pub struct GpuContext {
+    #[allow(dead_code)]
     pub instance: wgpu::Instance,
+    #[allow(dead_code)]
     pub adapter: wgpu::Adapter,
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
@@ -105,7 +107,7 @@ impl GpuContext {
 
         let info = adapter.get_info();
         eprintln!(
-            "[npr-engine] Adapter: {} ({:?}, {:?})",
+            "[cutenpr-engine] Adapter: {} ({:?}, {:?})",
             info.name, info.backend, info.device_type
         );
 

@@ -7,7 +7,7 @@ struct ShadowInstance {
 };
 
 @group(0) @binding(0)
-var<uniform> shadow_cam: ShadowUniform;
+var<storage, read> shadow_cams: array<ShadowUniform>;
 
 @group(0) @binding(1)
 var<storage, read> shadow_instances: array<ShadowInstance>;
@@ -19,6 +19,8 @@ struct VsIn {
 };
 
 @vertex
-fn vs_main(in: VsIn, @builtin(instance_index) inst_idx: u32) -> @builtin(position) vec4<f32> {
-    return shadow_cam.light_view_proj * shadow_instances[inst_idx].model * vec4<f32>(in.pos, 1.0);
+fn vs_main(in: VsIn, @builtin(instance_index) packed_idx: u32) -> @builtin(position) vec4<f32> {
+    let tile_idx = packed_idx >> 16u;
+    let inst_idx = packed_idx & 0xFFFFu;
+    return shadow_cams[tile_idx].light_view_proj * shadow_instances[inst_idx].model * vec4<f32>(in.pos, 1.0);
 }

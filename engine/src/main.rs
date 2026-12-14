@@ -57,6 +57,7 @@ struct SessionState {
     max_aovs: u32,
     shm: Option<SharedPixelBuffer>,
     scratch_pixels: Vec<u8>,
+    scene_synced: bool,
 }
 
 impl SessionState {
@@ -68,6 +69,7 @@ impl SessionState {
             max_aovs: 8,
             shm: None,
             scratch_pixels: Vec::new(),
+            scene_synced: false,
         }
     }
 }
@@ -238,6 +240,7 @@ fn handle_message(
         },
         ClientMessage::UpdateInstances { instances } => {
             rt.scene.set_instances(instances);
+            session.scene_synced = true;
             (
                 ServerMessage::Ack {
                     ok: true,
@@ -299,10 +302,12 @@ fn handle_message(
             far,
             is_ortho,
             jitter_xy,
+            world_bg,
         } => {
-            rt.scene
-                .camera
-                .update(view_mat4, proj_mat4, near, far, is_ortho, jitter_xy);
+            rt.scene.camera.update(
+                view_mat4, proj_mat4, near, far, is_ortho, jitter_xy, world_bg,
+            );
+            session.scene_synced = true;
             (
                 ServerMessage::Ack {
                     ok: true,
@@ -353,7 +358,7 @@ fn handle_message(
 
             let mut aov_offsets = HashMap::new();
 
-            if rt.scene.instances.is_empty() {
+            if !session.scene_synced && rt.scene.instances.is_empty() {
                 if let Err(e) = rt.gpu.render_fallback_gradient(
                     w,
                     h,
@@ -454,7 +459,7 @@ fn main() {
     let gpu = match GpuContext::new() {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("[npr-engine] Fatal GPU init error: {e}");
+            eprintln!("[cutenpr-engine] Fatal GPU init error: {e}");
             std::process::exit(1);
         }
     };
@@ -462,7 +467,7 @@ fn main() {
     let mut rt = match EngineRuntime::new(gpu, shader_dir) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("[npr-engine] Fatal runtime init error: {e}");
+            eprintln!("[cutenpr-engine] Fatal runtime init error: {e}");
             std::process::exit(1);
         }
     };
@@ -470,7 +475,7 @@ fn main() {
     let listener = match bind_listener(&ipc_name) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("[npr-engine] Failed to bind IPC '{ipc_name}': {e}");
+            eprintln!("[cutenpr-engine] Failed to bind IPC '{ipc_name}': {e}");
             std::process::exit(1);
         }
     };
@@ -490,7 +495,7 @@ fn main() {
                         Ok(Some(msg)) => {
                             let (resp, should_exit) = handle_message(msg, &mut rt, &mut session);
                             if let Err(e) = write_frame(&mut writer, &resp) {
-                                eprintln!("[npr-engine] IPC write error: {e}");
+                                eprintln!("[cutenpr-engine] IPC write error: {e}");
                                 break;
                             }
                             if should_exit {
@@ -498,18 +503,18 @@ fn main() {
                             }
                         }
                         Ok(None) => {
-                            eprintln!("[npr-engine] Client disconnected.");
+                            eprintln!("[cutenpr-engine] Client disconnected.");
                             break;
                         }
                         Err(e) => {
-                            eprintln!("[npr-engine] IPC read error: {e}");
+                            eprintln!("[cutenpr-engine] IPC read error: {e}");
                             break;
                         }
                     }
                 }
             }
             Err(e) => {
-                eprintln!("[npr-engine] Accept error: {e}");
+                eprintln!("[cutenpr-engine] Accept error: {e}");
             }
         }
     }

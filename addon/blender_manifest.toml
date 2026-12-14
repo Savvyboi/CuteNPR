@@ -1,11 +1,12 @@
 schema_version = "1.0.0"
-id = "npr_render_engine"
+id = "cute_npr"
 version = "0.1.0"
-name = "NPR Render Engine"
-tagline = "Decoupled Rust/wgpu NPR renderer with Render Graph & WGSL"
-maintainer = "NPR Render Engine Contributors"
+name = "CuteNPR"
+tagline = "Decoupled Rust/wgpu NPR render engine for Blender 5.x"
+maintainer = "CuteNPR Contributors"
 type = "add-on"
 blender_version_min = "5.0.0"
+website = "https://github.com/Savvyboi/CuteNPR"
 license = ["SPDX:GPL-3.0-or-later"]
 tags = ["Render"]
 permissions = { files = "Read WGSL shaders and presets, write local IPC socket" }

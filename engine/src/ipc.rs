@@ -165,6 +165,8 @@ pub enum ClientMessage {
         far: f32,
         is_ortho: bool,
         jitter_xy: [f32; 2],
+        #[serde(default = "default_world_bg")]
+        world_bg: [f32; 4],
     },
     SetRenderGraph {
         graph_json: String,
@@ -186,6 +188,10 @@ fn default_max_aovs() -> u32 {
 
 fn default_alpha_clip() -> f32 {
     0.5
+}
+
+fn default_world_bg() -> [f32; 4] {
+    [0.22, 0.28, 0.38, 1.0]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

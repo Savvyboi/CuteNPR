@@ -1,4 +1,4 @@
-# Custom NPR Render Engine for Blender — Master Architecture & Agent Execution Plan
+# CuteNPR — Master Architecture & Agent Execution Plan
 
 > **Target Audience:** Autonomous coding agents and human maintainers.  
 > **Architecture:** Decoupled **Rust + `wgpu` Sidecar Renderer** + **Thin Blender 5.x Python `RenderEngine` Bridge**.  

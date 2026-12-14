@@ -24,6 +24,7 @@ struct ShadowInstanceUniform {
 pub struct ShadowsPass {
     pipeline: wgpu::RenderPipeline,
     cam_bgl: wgpu::BindGroupLayout,
+    #[allow(dead_code)]
     pub atlas_tex: wgpu::Texture,
     pub atlas_view: wgpu::TextureView,
     pub cmp_sampler: wgpu::Sampler,
@@ -43,7 +44,7 @@ impl ShadowsPass {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -163,10 +164,10 @@ impl ShadowsPass {
                         let up = if dir.z.abs() > 0.98 { Vec3::Y } else { Vec3::Z };
                         let view = Mat4::look_at_rh(eye, center, up);
                         let proj = Mat4::orthographic_rh(
-                            -radius * 1.25,
-                            radius * 1.25,
-                            -radius * 1.25,
-                            radius * 1.25,
+                            -radius * 1.45,
+                            radius * 1.45,
+                            -radius * 1.45,
+                            radius * 1.45,
                             0.1,
                             radius * 6.0,
                         );
@@ -245,32 +246,37 @@ impl ShadowsPass {
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        let mut cam_bgs = Vec::new();
+        let num_tiles = shadow_views.iter().map(|(t, _)| *t).max().unwrap_or(0) + 1;
+        let mut cams = vec![
+            ShadowCamUniform {
+                light_view_proj: [[0.0; 4]; 4],
+            };
+            num_tiles.max(4)
+        ];
         for (tile_idx, lvp) in &shadow_views {
-            let cu = ShadowCamUniform {
+            cams[*tile_idx] = ShadowCamUniform {
                 light_view_proj: lvp.to_cols_array_2d(),
             };
-            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("shadow_cam_u"),
-                contents: bytemuck::bytes_of(&cu),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("shadow_cam_bg"),
-                layout: &self.cam_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: inst_storage.as_entire_binding(),
-                    },
-                ],
-            });
-            cam_bgs.push((*tile_idx, buf, bg));
         }
+        let cams_storage = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("shadow_cams_storage"),
+            contents: bytemuck::cast_slice(&cams),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let global_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_global_bg"),
+            layout: &self.cam_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: cams_storage.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: inst_storage.as_entire_binding(),
+                },
+            ],
+        });
 
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("shadows_pass"),
@@ -288,7 +294,8 @@ impl ShadowsPass {
         });
 
         rpass.set_pipeline(&self.pipeline);
-        for (tile_idx, _buf, cam_bg) in &cam_bgs {
+        rpass.set_bind_group(0, &global_bg, &[]);
+        for (tile_idx, _lvp) in &shadow_views {
             let tx = ((*tile_idx % 2) as u32) * SHADOW_TILE_SIZE;
             let ty = ((*tile_idx / 2) as u32) * SHADOW_TILE_SIZE;
             rpass.set_viewport(
@@ -300,13 +307,12 @@ impl ShadowsPass {
                 1.0,
             );
             rpass.set_scissor_rect(tx, ty, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
-            rpass.set_bind_group(0, cam_bg, &[]);
             for (idx, mesh_id) in draw_meshes.iter().enumerate() {
                 let mesh = &scene.meshes[mesh_id];
-                let i = idx as u32;
+                let packed = ((*tile_idx as u32) << 16) | (idx as u32);
                 rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 rpass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..mesh.index_count, 0, i..(i + 1));
+                rpass.draw_indexed(0..mesh.index_count, 0, packed..(packed + 1));
             }
         }
     }

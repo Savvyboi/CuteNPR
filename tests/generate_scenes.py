@@ -73,6 +73,13 @@ def build_suzanne_scene() -> None:
     add_camera((0.0, -4.6, 1.15), target=(0.0, 0.0, 0.15))
 
     scene = bpy.context.scene
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("World")
+    if scene.world.node_tree:
+        bg = scene.world.node_tree.nodes.get("Background")
+        if bg:
+            bg.inputs["Color"].default_value = (0.38, 0.50, 0.72, 1.0)
+            bg.inputs["Strength"].default_value = 1.0
     scene.render.resolution_x = 320
     scene.render.resolution_y = 240
     scene.render.resolution_percentage = 100
@@ -81,18 +88,19 @@ def build_suzanne_scene() -> None:
 
 def build_alpha_cards_scene() -> None:
     clear_scene()
-    # Create procedural leaf cutout RGBA texture
-    img = bpy.data.images.new("LeafAlpha", width=64, height=64, alpha=True)
+    # Create 256x256 smooth SDF leaf cutout RGBA texture
+    img = bpy.data.images.new("LeafAlpha", width=256, height=256, alpha=True)
     import numpy as np
 
-    y, x = np.mgrid[0:64, 0:64]
-    cx, cy = (x - 31.5) / 28.0, (y - 31.5) / 28.0
-    inside = (cx * cx * 1.4 + cy * cy) < 0.85
-    rgba = np.zeros((64, 64, 4), dtype=np.float32)
-    rgba[inside, 0] = 0.25
-    rgba[inside, 1] = 0.72
-    rgba[inside, 2] = 0.22
-    rgba[inside, 3] = 1.0
+    y, x = np.mgrid[0:256, 0:256]
+    cx, cy = (x - 127.5) / 110.0, (y - 127.5) / 110.0
+    dist = cx * cx * 1.45 + cy * cy
+    alpha_mask = np.clip((0.86 - dist) * 16.0 + 0.5, 0.0, 1.0)
+    rgba = np.zeros((256, 256, 4), dtype=np.float32)
+    rgba[..., 0] = 0.22
+    rgba[..., 1] = 0.72
+    rgba[..., 2] = 0.24
+    rgba[..., 3] = alpha_mask
     img.pixels.foreach_set(rgba.ravel())
     img.pack()
 
@@ -132,8 +140,15 @@ def build_alpha_cards_scene() -> None:
 
     add_sun_light("Sun", 3.0, (1.0, 0.97, 0.9), (45.0, 20.0, -30.0))
     add_camera((0.0, -5.0, 0.6), target=(0.0, 0.0, 0.1))
-    bpy.context.scene.render.resolution_x = 320
-    bpy.context.scene.render.resolution_y = 240
+    scene = bpy.context.scene
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("World")
+    if scene.world.node_tree:
+        bg = scene.world.node_tree.nodes.get("Background")
+        if bg:
+            bg.inputs["Color"].default_value = (0.45, 0.55, 0.70, 1.0)
+    scene.render.resolution_x = 320
+    scene.render.resolution_y = 240
     bpy.ops.wm.save_as_mainfile(filepath=str(SCENES_DIR / "alpha_cards.blend"))
 
 
@@ -192,6 +207,12 @@ def build_lights_scene() -> None:
                 kp.interpolation = "LINEAR"
 
     scene = bpy.context.scene
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("World")
+    if scene.world.node_tree:
+        bg = scene.world.node_tree.nodes.get("Background")
+        if bg:
+            bg.inputs["Color"].default_value = (0.36, 0.46, 0.65, 1.0)
     scene.frame_start = 1
     scene.frame_end = 120
     scene.render.resolution_x = 320

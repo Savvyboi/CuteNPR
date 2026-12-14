@@ -44,17 +44,18 @@ struct LightOut {
     @location(1) shadow_mask: vec4<f32>,
 };
 
-fn sample_shadow_tile(world_pos: vec3<f32>, light: LightGpu) -> f32 {
+fn sample_shadow_tile(world_pos: vec3<f32>, world_n: vec3<f32>, ndotl: f32, light: LightGpu) -> f32 {
     let tile_idx = i32(light.extra.z);
-    if tile_idx < 0 || light.extra.y < 0.5 {
+    if tile_idx < 0 || light.extra.y < 0.5 || ndotl <= 0.0 {
         return 1.0;
     }
-    let clip = light.light_view_proj * vec4<f32>(world_pos, 1.0);
+    let biased_pos = world_pos + world_n * 0.035;
+    let clip = light.light_view_proj * vec4<f32>(biased_pos, 1.0);
     if clip.w <= 1e-5 {
         return 1.0;
     }
     let ndc = clip.xyz / clip.w;
-    if abs(ndc.x) > 0.99 || abs(ndc.y) > 0.99 || ndc.z < 0.0 || ndc.z > 1.0 {
+    if abs(ndc.x) > 0.96 || abs(ndc.y) > 0.96 || ndc.z < 0.0 || ndc.z > 1.0 {
         return 1.0;
     }
     let tile_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -62,7 +63,8 @@ fn sample_shadow_tile(world_pos: vec3<f32>, light: LightGpu) -> f32 {
     let row = f32(tile_idx / 2);
     let atlas_uv = (vec2<f32>(col, row) + tile_uv) * 0.5;
     let texel = 1.0 / 2048.0;
-    let ref_d = ndc.z - 0.0025;
+    let bias = max(0.0045, 0.008 * (1.0 - clamp(ndotl, 0.0, 1.0)));
+    let ref_d = ndc.z - bias;
 
     var sum = 0.0;
     for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
@@ -82,10 +84,11 @@ fn fs_main(in: VsOut) -> LightOut {
 
     var out: LightOut;
     if rev_z <= 0.00001 {
-        // Stylized sky gradient background
-        let sky = mix(vec3<f32>(0.16, 0.19, 0.26), vec3<f32>(0.36, 0.45, 0.62), clamp(1.0 - in.uv.y, 0.0, 1.0));
-        out.lit_color = vec4<f32>(sky, 0.0);
-        out.shadow_mask = vec4<f32>(1.0, 1.0, 1.0, 0.0);
+        let sky_lo = cam.world_bg.rgb * 0.78;
+        let sky_hi = mix(cam.world_bg.rgb, vec3<f32>(0.55, 0.72, 0.96), 0.35);
+        let sky = mix(sky_lo, sky_hi, clamp(1.0 - in.uv.y, 0.0, 1.0));
+        out.lit_color = vec4<f32>(sky, cam.world_bg.a);
+        out.shadow_mask = vec4<f32>(1.0, 1.0, 1.0, cam.world_bg.a);
         return out;
     }
 
@@ -94,7 +97,6 @@ fn fs_main(in: VsOut) -> LightOut {
     let view_n = normalize(normal_curv.xyz);
     let ids = textureLoad(g_ids, coord, 0);
 
-    // Reconstruct world position from view position
     let view_pos = reconstruct_view_pos(in.uv, rev_z, cam.inv_proj);
     let inv_view = transpose(mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz));
     let cam_world_pos = cam.camera_pos.xyz;
@@ -139,18 +141,22 @@ fn fs_main(in: VsOut) -> LightOut {
             }
         }
 
-        let energy_scale = select(min(l.direction_intensity.w * 0.35, 3.0), min(l.direction_intensity.w * 0.02, 2.5), kind == 1u || kind == 2u);
+        let energy_scale = select(
+            min(l.direction_intensity.w * 0.24, 1.15),
+            min(l.direction_intensity.w * 0.008, 1.10),
+            kind == 1u || kind == 2u
+        );
         let ndotl = dot(world_n, l_dir_world);
         let self_band = cel_ramp(ndotl, bands, smooth_w);
-        let cast_vis = mix(1.0, sample_shadow_tile(world_pos, l), params.cast_shadow_strength);
+        let cast_vis = mix(1.0, sample_shadow_tile(world_pos, world_n, ndotl, l), params.cast_shadow_strength);
         let combined_vis = min(self_band, cast_vis);
 
         self_accum = max(self_accum, self_band);
         cast_accum = min(cast_accum, cast_vis);
 
         let lit_col = l.color_spot_size.rgb * energy_scale * atten;
-        let shaded_col = mix(mat.shadow_tint.rgb * params.cast_shadow_tint.rgb, vec3<f32>(1.0), combined_vis);
-        light_accum = light_accum + lit_col * shaded_col;
+        let cast_tint = mix(params.cast_shadow_tint.rgb, vec3<f32>(1.0), cast_vis);
+        light_accum = light_accum + lit_col * combined_vis * cast_tint;
 
         // Stylized specular
         let l_dir_view = normalize((cam.view * vec4<f32>(l_dir_world, 0.0)).xyz);
@@ -161,7 +167,7 @@ fn fs_main(in: VsOut) -> LightOut {
             mat.npr_params.z + 0.02,
             pow(ndoth, mix(64.0, 8.0, mat.surface_params.x))
         );
-        spec_accum = spec_accum + lit_col * spec_step * mat.npr_params.w * params.specular_boost * cast_vis;
+        spec_accum = spec_accum + lit_col * spec_step * mat.npr_params.w * params.specular_boost * combined_vis;
     }
 
     // Rim light
@@ -171,7 +177,9 @@ fn fs_main(in: VsOut) -> LightOut {
 
     let emission = mat.emission_color_strength.rgb * mat.emission_color_strength.w;
     let ambient = params.ambient_color.rgb * params.ambient_color.w;
-    let final_rgb = albedo * (ambient + light_accum) + spec_accum + mat.rim_color.rgb * rim + emission;
+    let shadow_base = mat.shadow_tint.rgb * (ambient + vec3<f32>(0.22));
+    let total_light = min(shadow_base + light_accum, vec3<f32>(1.35));
+    let final_rgb = albedo * total_light + spec_accum + mat.rim_color.rgb * rim + emission;
 
     out.lit_color = vec4<f32>(final_rgb, 1.0);
     out.shadow_mask = vec4<f32>(self_accum, cast_accum, min(self_accum, cast_accum), 1.0);

@@ -10,6 +10,7 @@ struct CameraUniform {
     camera_pos: vec4<f32>,
     near_far_ortho_jitter: vec4<f32>,
     resolution_info: vec4<f32>,
+    world_bg: vec4<f32>,
 };
 
 struct MaterialGpu {
@@ -48,13 +49,17 @@ fn linearize_view_depth(uv: vec2<f32>, rev_depth: f32, inv_proj: mat4x4<f32>) ->
 }
 
 fn cel_ramp(ndotl: f32, bands: f32, smoothness: f32) -> f32 {
-    let t = clamp(ndotl * 0.5 + 0.5, 0.0, 1.0);
-    let b = max(bands, 1.0);
-    let scaled = t * b;
+    let s = max(smoothness, 0.005);
+    if bands <= 2.0 {
+        return smoothstep(0.08 - s, 0.08 + s, ndotl);
+    }
+    let t = clamp((ndotl + 0.1) / 1.1, 0.0, 1.0);
+    let steps = max(bands - 1.0, 1.0);
+    let scaled = t * steps;
     let idx = floor(scaled);
     let frac = scaled - idx;
-    let edge = smoothstep(0.5 - smoothness, 0.5 + smoothness, frac);
-    return clamp((idx + edge) / b, 0.0, 1.0);
+    let edge = smoothstep(0.5 - s, 0.5 + s, frac);
+    return clamp((idx + edge) / steps, 0.0, 1.0);
 }
 
 fn hash21(p: vec2<f32>) -> f32 {
@@ -64,24 +69,23 @@ fn hash21(p: vec2<f32>) -> f32 {
 }
 
 fn hatch_pattern(uv: vec2<f32>, lum: f32, scale: f32) -> f32 {
-    let p = uv * scale;
-    let d1 = abs(fract((p.x + p.y) * 1.0) - 0.5) * 2.0;
-    let d2 = abs(fract((p.x - p.y) * 1.0) - 0.5) * 2.0;
+    let p = uv * (scale * 2.2);
+    let d1 = abs(fract(p.x + p.y) - 0.5) * 2.0;
+    let d2 = abs(fract(p.x - p.y) - 0.5) * 2.0;
     let d3 = abs(fract(p.x * 1.414) - 0.5) * 2.0;
 
+    let s1 = 1.0 - smoothstep(0.18, 0.36, d1);
+    let s2 = 1.0 - smoothstep(0.18, 0.36, d2);
+    let s3 = 1.0 - smoothstep(0.16, 0.32, d3);
+
+    let w1 = smoothstep(0.84, 0.56, lum);
+    let w2 = smoothstep(0.58, 0.30, lum);
+    let w3 = smoothstep(0.32, 0.10, lum);
+
     var ink = 1.0;
-    if lum < 0.72 {
-        let w = smoothstep(0.18, 0.34, d1);
-        ink = min(ink, mix(0.28, 1.0, w));
-    }
-    if lum < 0.48 {
-        let w = smoothstep(0.18, 0.34, d2);
-        ink = min(ink, mix(0.18, 1.0, w));
-    }
-    if lum < 0.24 {
-        let w = smoothstep(0.16, 0.32, d3);
-        ink = min(ink, mix(0.10, 1.0, w));
-    }
+    ink = min(ink, 1.0 - s1 * w1 * 0.55);
+    ink = min(ink, 1.0 - s2 * w2 * 0.68);
+    ink = min(ink, 1.0 - s3 * w3 * 0.78);
     return ink;
 }
 
@@ -97,10 +101,10 @@ fn sample_triplanar_stroke(world_pos: vec3<f32>, world_normal: vec3<f32>, lum: f
 
 // Screen-space-compensated octave-blended stroke anchoring for consistent line density across zoom.
 fn screen_compensated_hatch(world_pos: vec3<f32>, world_normal: vec3<f32>, view_depth: f32, lum: f32, base_scale: f32) -> f32 {
-    let d = max(view_depth, 0.25);
-    let lod = max(0.0, log2(d));
+    let d = max(view_depth, 0.5);
+    let lod = max(0.0, log2(d * 0.35));
     let oct0 = floor(lod);
-    let blend = fract(lod);
+    let blend = smoothstep(0.15, 0.85, fract(lod));
     let s0 = base_scale / exp2(oct0);
     let s1 = s0 * 0.5;
     let h0 = sample_triplanar_stroke(world_pos, world_normal, lum, s0);

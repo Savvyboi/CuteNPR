@@ -1,14 +1,13 @@
-"""NPR Render Engine — Blender 5.x Extension Entrypoint."""
+"""CuteNPR — Blender 5.x Extension Entrypoint."""
 
 from __future__ import annotations
 
 import atexit
-import json
 import bpy
 
 from . import nodes
-from .daemon import get_daemon, resolve_shader_dir, shutdown_daemon
-from .engine import NPRRenderEngine
+from .daemon import shutdown_daemon
+from .engine import CuteNPRRenderEngine
 from .nodes.wgsl_parser import scan_and_register_custom_nodes
 
 
@@ -22,7 +21,7 @@ def _on_npr_setting_changed(self, context):
 def _poll_custom_wgsl_timer() -> float | None:
     try:
         scene = bpy.context.scene
-        if scene is not None and scene.render.engine == "NPR_ENGINE":
+        if scene is not None and scene.render.engine == "CUTE_NPR":
             changed = scan_and_register_custom_nodes(force=False)
             if changed:
                 _on_npr_setting_changed(None, bpy.context)
@@ -31,7 +30,7 @@ def _poll_custom_wgsl_timer() -> float | None:
     return 0.15
 
 
-class NPRSceneSettings(bpy.types.PropertyGroup):
+class CuteNPRSceneSettings(bpy.types.PropertyGroup):
     preset: bpy.props.EnumProperty(
         name="Style Preset",
         description="Plug-and-play stylized look preset",
@@ -39,7 +38,7 @@ class NPRSceneSettings(bpy.types.PropertyGroup):
             ("anime", "Anime Cel", "Crisp cel shading with fine dark outlines"),
             ("ink", "Ink & Hatch", "High-contrast ink shadows with cross-hatching"),
             ("painterly", "Painterly", "Kuwahara brush strokes with warm paper finish"),
-            ("custom", "Custom Node Graph", "Evaluate an NPR Render Graph node tree"),
+            ("custom", "Custom Node Graph", "Evaluate a CuteNPR Render Graph node tree"),
         ],
         default="anime",
         update=_on_npr_setting_changed,
@@ -52,39 +51,39 @@ class NPRSceneSettings(bpy.types.PropertyGroup):
     )
     custom_graph: bpy.props.PointerProperty(
         name="Render Graph",
-        description="Custom NPR Render Graph NodeTree",
+        description="Custom CuteNPR Render Graph NodeTree",
         type=bpy.types.NodeTree,
-        poll=lambda self, nt: nt.bl_idname == "NPRRenderGraphTree",
+        poll=lambda self, nt: nt.bl_idname == "CuteNPRRenderGraphTree",
         update=_on_npr_setting_changed,
     )
 
 
-class NPRMaterialSettings(bpy.types.PropertyGroup):
+class CuteNPRMaterialSettings(bpy.types.PropertyGroup):
     use_override: bpy.props.BoolProperty(
-        name="Override NPR Shading",
+        name="Override CuteNPR Shading",
         description="Override auto-translated Principled BSDF NPR shading parameters",
         default=False,
     )
     shadow_tint: bpy.props.FloatVectorProperty(
-        name="Shadow Tint", subtype="COLOR", size=4, min=0.0, max=1.0, default=(0.42, 0.45, 0.58, 1.0)
+        name="Shadow Tint", subtype="COLOR", size=4, min=0.0, max=1.0, default=(0.44, 0.48, 0.64, 1.0)
     )
     rim_color: bpy.props.FloatVectorProperty(
         name="Rim Color", subtype="COLOR", size=4, min=0.0, max=1.0, default=(1.0, 0.96, 0.88, 1.0)
     )
-    rim_threshold: bpy.props.FloatProperty(name="Rim Threshold", default=0.65, min=0.0, max=1.0)
-    rim_intensity: bpy.props.FloatProperty(name="Rim Intensity", default=0.35, min=0.0, max=2.0)
+    rim_threshold: bpy.props.FloatProperty(name="Rim Threshold", default=0.68, min=0.0, max=1.0)
+    rim_intensity: bpy.props.FloatProperty(name="Rim Intensity", default=0.32, min=0.0, max=2.0)
     specular_threshold: bpy.props.FloatProperty(name="Spec Threshold", default=0.92, min=0.0, max=1.0)
-    specular_intensity: bpy.props.FloatProperty(name="Spec Intensity", default=0.45, min=0.0, max=2.0)
+    specular_intensity: bpy.props.FloatProperty(name="Spec Intensity", default=0.40, min=0.0, max=2.0)
     cel_bands: bpy.props.IntProperty(name="Cel Bands", default=2, min=1, max=8)
-    cel_smoothness: bpy.props.FloatProperty(name="Cel Smoothness", default=0.04, min=0.0, max=0.5)
+    cel_smoothness: bpy.props.FloatProperty(name="Cel Smoothness", default=0.03, min=0.0, max=0.5)
     outline_color: bpy.props.FloatVectorProperty(
         name="Outline Color", subtype="COLOR", size=4, min=0.0, max=1.0, default=(0.06, 0.05, 0.08, 1.0)
     )
     custom_wgsl_path: bpy.props.StringProperty(name="Custom WGSL", default="")
 
 
-class NPR_OT_reload_shaders(bpy.types.Operator):
-    bl_idname = "npr.reload_shaders"
+class CUTENPR_OT_reload_shaders(bpy.types.Operator):
+    bl_idname = "cutenpr.reload_shaders"
     bl_label = "Reload WGSL Shaders"
     bl_description = "Rescan custom WGSL files and refresh auto-generated nodes"
 
@@ -94,26 +93,26 @@ class NPR_OT_reload_shaders(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class NPR_OT_create_default_graph(bpy.types.Operator):
-    bl_idname = "npr.create_default_graph"
+class CUTENPR_OT_create_default_graph(bpy.types.Operator):
+    bl_idname = "cutenpr.create_default_graph"
     bl_label = "Create Editable Graph From Preset"
-    bl_description = "Create an NPRRenderGraphTree initialized with a standard NPR pipeline"
+    bl_description = "Create a CuteNPRRenderGraphTree initialized with a standard NPR pipeline"
 
     def execute(self, context):
-        nt = bpy.data.node_groups.new("NPR_Graph", "NPRRenderGraphTree")
-        sh = nt.nodes.new("NPRShadowsNode")
+        nt = bpy.data.node_groups.new("CuteNPR_Graph", "CuteNPRRenderGraphTree")
+        sh = nt.nodes.new("CuteNPRShadowsNode")
         sh.location = (-500, 150)
-        gb = nt.nodes.new("NPRGBufferNode")
+        gb = nt.nodes.new("CuteNPRGBufferNode")
         gb.location = (-500, -100)
-        lit = nt.nodes.new("NPRLightingNode")
+        lit = nt.nodes.new("CuteNPRLightingNode")
         lit.location = (-220, 100)
-        ed = nt.nodes.new("NPREdgeDetectNode")
+        ed = nt.nodes.new("CuteNPREdgeDetectNode")
         ed.location = (40, 100)
-        fa = nt.nodes.new("NPRForwardAlphaNode")
+        fa = nt.nodes.new("CuteNPRForwardAlphaNode")
         fa.location = (280, 100)
-        taa = nt.nodes.new("NPRTaaNode")
+        taa = nt.nodes.new("CuteNPRTaaNode")
         taa.location = (500, 100)
-        out = nt.nodes.new("NPROutputNode")
+        out = nt.nodes.new("CuteNPROutputNode")
         out.location = (740, 100)
 
         nt.links.new(sh.outputs["Shadow Atlas"], lit.inputs["Shadow Atlas"])
@@ -121,20 +120,20 @@ class NPR_OT_create_default_graph(bpy.types.Operator):
         nt.links.new(ed.outputs["Color"], fa.inputs["Color"])
         nt.links.new(fa.outputs["Color"], taa.inputs["Color"])
         nt.links.new(taa.outputs["Color"], out.inputs["Combined"])
-        nt.links.new(ed.outputs["Edge Mask"], out.inputs["NPR_Edges"])
-        nt.links.new(lit.outputs["Shadow Mask"], out.inputs["NPR_ShadowMask"])
+        nt.links.new(ed.outputs["Edge Mask"], out.inputs["CuteNPR_Edges"])
+        nt.links.new(lit.outputs["Shadow Mask"], out.inputs["CuteNPR_ShadowMask"])
 
-        context.scene.npr_settings.custom_graph = nt
-        context.scene.npr_settings.preset = "custom"
+        context.scene.cutenpr_settings.custom_graph = nt
+        context.scene.cutenpr_settings.preset = "custom"
         return {"FINISHED"}
 
 
-class NPR_PT_render_settings(bpy.types.Panel):
-    bl_label = "NPR Render Engine"
+class CUTENPR_PT_render_settings(bpy.types.Panel):
+    bl_label = "CuteNPR"
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
     bl_context = "render"
-    COMPAT_ENGINES = {"NPR_ENGINE"}
+    COMPAT_ENGINES = {"CUTE_NPR"}
 
     @classmethod
     def poll(cls, context):
@@ -142,21 +141,21 @@ class NPR_PT_render_settings(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        settings = context.scene.npr_settings
+        settings = context.scene.cutenpr_settings
         layout.prop(settings, "preset")
         layout.prop(settings, "use_taa")
         if settings.preset == "custom":
             layout.prop(settings, "custom_graph")
-            layout.operator("npr.create_default_graph")
-        layout.operator("npr.reload_shaders")
+            layout.operator("cutenpr.create_default_graph")
+        layout.operator("cutenpr.reload_shaders")
 
 
-class NPR_PT_material_settings(bpy.types.Panel):
-    bl_label = "NPR Material Override"
+class CUTENPR_PT_material_settings(bpy.types.Panel):
+    bl_label = "CuteNPR Material Override"
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
     bl_context = "material"
-    COMPAT_ENGINES = {"NPR_ENGINE"}
+    COMPAT_ENGINES = {"CUTE_NPR"}
 
     @classmethod
     def poll(cls, context):
@@ -164,7 +163,7 @@ class NPR_PT_material_settings(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        npr_mat = context.material.npr_material
+        npr_mat = context.material.cutenpr_material
         layout.prop(npr_mat, "use_override")
         col = layout.column()
         col.enabled = npr_mat.use_override
@@ -180,7 +179,12 @@ class NPR_PT_material_settings(bpy.types.Panel):
 
 
 def _get_compatible_panels():
-    from bl_ui import properties_render, properties_output, properties_view_layer, properties_material
+    from bl_ui import (
+        properties_render,
+        properties_output,
+        properties_view_layer,
+        properties_material,
+    )
 
     panels = []
     for mod in (properties_render, properties_output, properties_view_layer, properties_material):
@@ -193,13 +197,13 @@ def _get_compatible_panels():
 
 
 _CLASSES = (
-    NPRSceneSettings,
-    NPRMaterialSettings,
-    NPR_OT_reload_shaders,
-    NPR_OT_create_default_graph,
-    NPRRenderEngine,
-    NPR_PT_render_settings,
-    NPR_PT_material_settings,
+    CuteNPRSceneSettings,
+    CuteNPRMaterialSettings,
+    CUTENPR_OT_reload_shaders,
+    CUTENPR_OT_create_default_graph,
+    CuteNPRRenderEngine,
+    CUTENPR_PT_render_settings,
+    CUTENPR_PT_material_settings,
 )
 
 
@@ -207,10 +211,10 @@ def register():
     nodes.register()
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
-    bpy.types.Scene.npr_settings = bpy.props.PointerProperty(type=NPRSceneSettings)
-    bpy.types.Material.npr_material = bpy.props.PointerProperty(type=NPRMaterialSettings)
+    bpy.types.Scene.cutenpr_settings = bpy.props.PointerProperty(type=CuteNPRSceneSettings)
+    bpy.types.Material.cutenpr_material = bpy.props.PointerProperty(type=CuteNPRMaterialSettings)
     for panel in _get_compatible_panels():
-        panel.COMPAT_ENGINES.add("NPR_ENGINE")
+        panel.COMPAT_ENGINES.add("CUTE_NPR")
     if not bpy.app.timers.is_registered(_poll_custom_wgsl_timer):
         bpy.app.timers.register(_poll_custom_wgsl_timer, first_interval=0.15)
     atexit.register(shutdown_daemon)
@@ -221,11 +225,11 @@ def unregister():
         bpy.app.timers.unregister(_poll_custom_wgsl_timer)
     shutdown_daemon()
     for panel in _get_compatible_panels():
-        panel.COMPAT_ENGINES.discard("NPR_ENGINE")
-    if hasattr(bpy.types.Material, "npr_material"):
-        del bpy.types.Material.npr_material
-    if hasattr(bpy.types.Scene, "npr_settings"):
-        del bpy.types.Scene.npr_settings
+        panel.COMPAT_ENGINES.discard("CUTE_NPR")
+    if hasattr(bpy.types.Material, "cutenpr_material"):
+        del bpy.types.Material.cutenpr_material
+    if hasattr(bpy.types.Scene, "cutenpr_settings"):
+        del bpy.types.Scene.cutenpr_settings
     for cls in reversed(_CLASSES):
         bpy.utils.unregister_class(cls)
     nodes.unregister()

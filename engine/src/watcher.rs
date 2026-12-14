@@ -37,7 +37,7 @@ impl ShaderWatcher {
             .watch(shader_dir, RecursiveMode::Recursive)
             .map_err(|e| format!("Failed to watch shader dir '{}': {e}", shader_dir.display()))?;
 
-        eprintln!("[npr-engine] Watching shaders in {}", shader_dir.display());
+        eprintln!("[cutenpr-engine] Watching shaders in {}", shader_dir.display());
         Ok(Self {
             _watcher: watcher,
             changed,

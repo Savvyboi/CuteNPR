@@ -77,25 +77,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var rgb = base.rgb;
     if params.mode == 1u && rev_z > 0.00001 {
-        // Painterly Kuwahara + subtle canvas grain
         let k_col = kuwahara_4q(coord, dims, i32(round(params.radius)));
-        let grain = (hash21(vec2<f32>(coord) * 0.75) - 0.5) * 0.05;
+        let grain = (hash21(vec2<f32>(coord) * 0.75) - 0.5) * 0.04;
         rgb = mix(rgb, k_col, params.strength) * params.paper_tint.rgb + grain;
     } else if params.mode == 2u && rev_z > 0.00001 {
-        // Ink & Hatch using triplanar + screen-compensated stroke anchoring
         let view_pos = reconstruct_view_pos(in.uv, rev_z, cam.inv_proj);
         let view_n = normalize(textureLoad(g_normal, coord, 0).xyz);
         let inv_view = transpose(mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz));
         let world_pos = cam.camera_pos.xyz + inv_view * view_pos;
         let world_n = normalize(inv_view * view_n);
         let sh = textureLoad(shadow_mask, coord, 0).z;
-        let lum = dot(rgb, vec3<f32>(0.299, 0.587, 0.114)) * mix(0.45, 1.0, sh);
-        let hatch = screen_compensated_hatch(world_pos, world_n, max(-view_pos.z, 0.2), lum, params.scale);
-        let paper = params.paper_tint.rgb * (0.96 + 0.04 * hash21(vec2<f32>(coord)));
-        let ink_col = paper * mix(1.0, hatch, params.strength);
-        rgb = mix(rgb * hatch, ink_col, 0.65);
+        let lum = clamp(dot(rgb, vec3<f32>(0.299, 0.587, 0.114)) * mix(0.55, 1.05, sh), 0.0, 1.0);
+        let hatch = screen_compensated_hatch(world_pos, world_n, max(-view_pos.z, 0.5), lum, params.scale);
+        let paper = params.paper_tint.rgb * (0.97 + 0.03 * hash21(vec2<f32>(coord)));
+        let ink_base = mix(paper * 0.92, rgb * 0.95, 0.35);
+        rgb = ink_base * mix(1.0, hatch, params.strength);
     } else if params.mode == 3u && rev_z > 0.00001 {
-        // Halftone screen
         let lum = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
         let p = vec2<f32>(coord) / max(params.scale, 2.0);
         let cell = fract(p) - 0.5;

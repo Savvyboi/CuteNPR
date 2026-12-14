@@ -16,4 +16,5 @@ dist/
 # Compiled binaries in addon/bin (populated by CI or local build)
 addon/bin/*.exe
 addon/bin/npr-engine
+addon/bin/cutenpr-engine
 !addon/bin/.gitkeep

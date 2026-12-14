@@ -174,7 +174,7 @@ pub fn validate_wgsl(file: &str, full_src: &str, prelude_lines: u32) -> Result<(
         let line = raw_line.saturating_sub(prelude_lines).max(1);
         let column = loc.map(|l| l.line_position).unwrap_or(1);
         let msg = err.to_string();
-        eprintln!("[npr-engine] WGSL parse error in {file}:{line}:{column}: {msg}");
+        eprintln!("[cutenpr-engine] WGSL parse error in {file}:{line}:{column}: {msg}");
         ShaderError {
             file: file.to_string(),
             line,
@@ -193,7 +193,7 @@ pub fn validate_wgsl(file: &str, full_src: &str, prelude_lines: u32) -> Result<(
         let line = raw_line.saturating_sub(prelude_lines).max(1);
         let column = loc.map(|l| l.line_position).unwrap_or(1);
         let msg = err.as_inner().to_string();
-        eprintln!("[npr-engine] WGSL validation error in {file}:{line}:{column}: {msg}");
+        eprintln!("[cutenpr-engine] WGSL validation error in {file}:{line}:{column}: {msg}");
         ShaderError {
             file: file.to_string(),
             line,
@@ -219,7 +219,7 @@ pub fn create_validated_shader_module(
     });
     if let Some(err) = pollster::block_on(device.pop_error_scope()) {
         let msg = err.to_string();
-        eprintln!("[npr-engine] wgpu shader error in {file}: {msg}");
+        eprintln!("[cutenpr-engine] wgpu shader error in {file}: {msg}");
         return Err(ShaderError {
             file: file.to_string(),
             line: 1,
@@ -231,6 +231,7 @@ pub fn create_validated_shader_module(
 }
 
 pub struct CustomWgslPass {
+    #[allow(dead_code)]
     pub file_label: String,
     pub params_decl: Vec<WgslParamDecl>,
     pipeline: wgpu::RenderPipeline,
@@ -369,7 +370,7 @@ impl CustomWgslPass {
         });
         if let Some(err) = pollster::block_on(device.pop_error_scope()) {
             let msg = err.to_string();
-            eprintln!("[npr-engine] wgpu pipeline error in {file_label}: {msg}");
+            eprintln!("[cutenpr-engine] wgpu pipeline error in {file_label}: {msg}");
             return Err(ShaderError {
                 file: file_label.to_string(),
                 line: 1,

@@ -825,9 +825,9 @@ impl RenderGraphExecutor {
                 mapped.as_str()
             } else {
                 match aov_name.as_str() {
-                    "NPR_Albedo" => "g_albedo",
-                    "NPR_Normal" => "g_normal",
-                    "NPR_Depth" => "g_depth",
+                    "CuteNPR_Albedo" | "NPR_Albedo" => "g_albedo",
+                    "CuteNPR_Normal" | "NPR_Normal" => "g_normal",
+                    "CuteNPR_Depth" | "NPR_Depth" => "g_depth",
                     _ => self.graph.final_output.as_str(),
                 }
             };

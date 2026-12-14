@@ -8,6 +8,7 @@ struct CameraUniform {
     camera_pos: vec4<f32>,
     near_far_ortho_jitter: vec4<f32>,
     resolution_info: vec4<f32>,
+    world_bg: vec4<f32>,
 };
 
 struct InstanceUniform {

@@ -8,6 +8,7 @@ import ctypes.wintypes
 from multiprocessing import shared_memory
 import os
 from pathlib import Path
+import queue
 import socket
 import struct
 import subprocess
@@ -19,6 +20,7 @@ from typing import Any
 from . import _msgpack
 
 MAX_FRAME_BYTES = 256 * 1024 * 1024
+_PIPE_WRITE_CHUNK = 1024 * 1024
 
 if sys.platform == "win32":
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -99,7 +101,8 @@ class _WinPipeChannel:
         total = 0
         written = ctypes.wintypes.DWORD(0)
         while total < len(mv):
-            chunk = mv[total:]
+            end = min(total + _PIPE_WRITE_CHUNK, len(mv))
+            chunk = mv[total:end]
             buf = (ctypes.c_ubyte * len(chunk)).from_buffer_copy(chunk)
             ok = _kernel32.WriteFile(
                 self._handle,
@@ -182,9 +185,9 @@ class _UnixSocketChannel:
 
 
 def resolve_binary_path() -> Path:
-    """Locate the bundled npr-engine binary or dev build fallback."""
+    """Locate the bundled cutenpr-engine binary or dev build fallback."""
     addon_dir = Path(__file__).resolve().parent
-    exe_name = "npr-engine.exe" if sys.platform == "win32" else "npr-engine"
+    exe_name = "cutenpr-engine.exe" if sys.platform == "win32" else "cutenpr-engine"
     candidates = [
         addon_dir / "bin" / exe_name,
         addon_dir.parent / "engine" / "target" / "release" / exe_name,
@@ -194,7 +197,7 @@ def resolve_binary_path() -> Path:
         if p.is_file():
             return p
     raise FileNotFoundError(
-        f"NPR sidecar binary '{exe_name}' not found. Checked: {[str(c) for c in candidates]}"
+        f"CuteNPR sidecar binary '{exe_name}' not found. Checked: {[str(c) for c in candidates]}"
     )
 
 
@@ -207,7 +210,7 @@ def resolve_shader_dir() -> Path:
     return addon_dir / "shaders"
 
 
-class NPRDaemonClient:
+class CuteNPRDaemonClient:
     """Manages the Rust sidecar process, IPC connection, and shared memory."""
 
     def __init__(self) -> None:
@@ -227,6 +230,7 @@ class NPRDaemonClient:
         self._stderr_thread: threading.Thread | None = None
         self.status_banner: str = ""
         self.last_shader_errors: list[dict[str, Any]] = []
+        self.last_graph_json: str = ""
         self.needs_full_sync: bool = True
 
     @property
@@ -272,6 +276,7 @@ class NPRDaemonClient:
                     self._proc.wait(timeout=1.5)
             self._proc = None
 
+        self.last_graph_json = ""
         self._close_shm()
 
     def _close_shm(self) -> None:
@@ -301,14 +306,14 @@ class NPRDaemonClient:
             if self.is_alive:
                 return
             if self._proc is not None or self._channel is not None:
-                self.status_banner = "NPR sidecar restarting after disconnect..."
+                self.status_banner = "CuteNPR sidecar restarting after disconnect..."
                 self._cleanup_connection()
                 self.needs_full_sync = True
 
             bin_path = resolve_binary_path()
             shader_dir = resolve_shader_dir()
             self._ipc_seq += 1
-            ipc_name = f"npr_{os.getpid()}_{self._ipc_seq}_{int(time.time() * 1000) % 100000}"
+            ipc_name = f"cutenpr_{os.getpid()}_{self._ipc_seq}_{int(time.time() * 1000) % 100000}"
 
             creationflags = 0
             if sys.platform == "win32":
@@ -336,28 +341,51 @@ class NPRDaemonClient:
                 t.start()
                 self._stderr_thread = t
 
-            # Wait for READY\n on stdout
+            # Non-blocking READY handshake via reader thread + Queue timeout
+            ready_q: queue.Queue[str] = queue.Queue()
+
+            def _read_stdout_ready() -> None:
+                try:
+                    if proc.stdout is None:
+                        return
+                    for raw in iter(proc.stdout.readline, b""):
+                        s = raw.decode("utf-8", errors="replace").strip()
+                        if s:
+                            ready_q.put(s)
+                            if s == "READY":
+                                return
+                except Exception:
+                    pass
+
+            t_out = threading.Thread(target=_read_stdout_ready, daemon=True)
+            t_out.start()
+
             deadline = time.monotonic() + 10.0
             ready = False
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     raise RuntimeError(
-                        f"NPR sidecar exited prematurely ({proc.returncode}): {self.stderr_tail}"
+                        f"CuteNPR sidecar exited prematurely ({proc.returncode}): {self.stderr_tail}"
                     )
-                if proc.stdout is None:
-                    break
-                line = proc.stdout.readline().decode("utf-8", errors="replace").strip()
-                if line == "READY":
-                    ready = True
-                    break
+                try:
+                    line = ready_q.get(timeout=0.05)
+                    if line == "READY":
+                        ready = True
+                        break
+                except queue.Empty:
+                    continue
+
             if not ready:
                 self._cleanup_connection()
-                raise RuntimeError(f"NPR sidecar timed out waiting for READY: {self.stderr_tail}")
+                raise RuntimeError(
+                    f"CuteNPR sidecar timed out waiting for READY: {self.stderr_tail}"
+                )
 
             if sys.platform == "win32":
                 self._channel = _WinPipeChannel(ipc_name)
             else:
                 self._channel = _UnixSocketChannel(ipc_name)
+            self.last_graph_json = ""
             self.needs_full_sync = True
 
     def ensure_session(
@@ -386,7 +414,7 @@ class NPRDaemonClient:
             total_bytes = slot_bytes * 2
 
             self._shm_seq += 1
-            shm_name = f"npr_{os.getpid()}_{self._shm_seq}"[:28]
+            shm_name = f"cnpr_{os.getpid()}_{self._shm_seq}"[:28]
             self._shm = shared_memory.SharedMemory(
                 name=shm_name,
                 create=True,
@@ -433,7 +461,7 @@ class NPRDaemonClient:
             try:
                 return self._send_and_recv(msg)
             except (BrokenPipeError, EOFError, OSError) as exc:
-                self.status_banner = f"NPR sidecar interrupted ({exc}); will auto-restart"
+                self.status_banner = f"CuteNPR sidecar interrupted ({exc}); will auto-restart"
                 self._cleanup_connection()
                 self.needs_full_sync = True
                 raise
@@ -461,7 +489,7 @@ class NPRDaemonClient:
                 self.status_banner = (
                     f"WGSL Error ({first.get('file')}:{first.get('line')}): {first.get('message')}"
                 )
-            elif self.status_banner.startswith("WGSL Error") or self.status_banner.startswith("NPR sidecar"):
+            elif self.status_banner.startswith("WGSL Error") or self.status_banner.startswith("CuteNPR sidecar"):
                 self.status_banner = ""
             return resp
 
@@ -471,13 +499,16 @@ class NPRDaemonClient:
         return memoryview(self._shm.buf)[aov_offset : aov_offset + byte_len]
 
 
-_GLOBAL_DAEMON: NPRDaemonClient | None = None
+# Backwards-compatible alias
+NPRDaemonClient = CuteNPRDaemonClient
+
+_GLOBAL_DAEMON: CuteNPRDaemonClient | None = None
 
 
-def get_daemon() -> NPRDaemonClient:
+def get_daemon() -> CuteNPRDaemonClient:
     global _GLOBAL_DAEMON
     if _GLOBAL_DAEMON is None:
-        _GLOBAL_DAEMON = NPRDaemonClient()
+        _GLOBAL_DAEMON = CuteNPRDaemonClient()
     return _GLOBAL_DAEMON
 
 

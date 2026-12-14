@@ -1,4 +1,4 @@
-"""Custom NPR Render Graph NodeTree, built-in pass nodes, and JSON serializer."""
+"""Custom CuteNPR Render Graph NodeTree, built-in pass nodes, and JSON serializer."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import nodeitems_utils
 from nodeitems_utils import NodeCategory, NodeItem
 
 
-class NPRTextureSocket(bpy.types.NodeSocket):
-    bl_idname = "NPRTextureSocket"
+class CuteNPRTextureSocket(bpy.types.NodeSocket):
+    bl_idname = "CuteNPRTextureSocket"
     bl_label = "Texture"
 
     def draw(self, context, layout, node, text):
@@ -21,9 +21,9 @@ class NPRTextureSocket(bpy.types.NodeSocket):
         return (0.32, 0.72, 0.96, 1.0)
 
 
-class NPRRenderGraphTree(bpy.types.NodeTree):
-    bl_idname = "NPRRenderGraphTree"
-    bl_label = "NPR Render Graph"
+class CuteNPRRenderGraphTree(bpy.types.NodeTree):
+    bl_idname = "CuteNPRRenderGraphTree"
+    bl_label = "CuteNPR Render Graph"
     bl_icon = "NODETREE"
 
     def update(self):
@@ -33,36 +33,36 @@ class NPRRenderGraphTree(bpy.types.NodeTree):
                     area.tag_redraw()
 
 
-class _NPRBaseNode(bpy.types.Node):
+class _CuteNPRBaseNode(bpy.types.Node):
     @classmethod
     def poll(cls, ntree):
-        return ntree.bl_idname == "NPRRenderGraphTree"
+        return ntree.bl_idname == "CuteNPRRenderGraphTree"
 
 
-class NPRShadowsNode(_NPRBaseNode):
-    bl_idname = "NPRShadowsNode"
+class CuteNPRShadowsNode(_CuteNPRBaseNode):
+    bl_idname = "CuteNPRShadowsNode"
     bl_label = "Shadow Atlas"
     npr_pass_kind = "shadows"
 
     def init(self, context):
-        self.outputs.new("NPRTextureSocket", "Shadow Atlas")
+        self.outputs.new("CuteNPRTextureSocket", "Shadow Atlas")
 
 
-class NPRGBufferNode(_NPRBaseNode):
-    bl_idname = "NPRGBufferNode"
+class CuteNPRGBufferNode(_CuteNPRBaseNode):
+    bl_idname = "CuteNPRGBufferNode"
     bl_label = "G-Buffer"
     npr_pass_kind = "gbuffer"
 
     def init(self, context):
-        self.outputs.new("NPRTextureSocket", "Albedo")
-        self.outputs.new("NPRTextureSocket", "Normal")
-        self.outputs.new("NPRTextureSocket", "Depth")
-        self.outputs.new("NPRTextureSocket", "Motion")
+        self.outputs.new("CuteNPRTextureSocket", "Albedo")
+        self.outputs.new("CuteNPRTextureSocket", "Normal")
+        self.outputs.new("CuteNPRTextureSocket", "Depth")
+        self.outputs.new("CuteNPRTextureSocket", "Motion")
 
 
-class NPRLightingNode(_NPRBaseNode):
-    bl_idname = "NPRLightingNode"
-    bl_label = "NPR Lighting"
+class CuteNPRLightingNode(_CuteNPRBaseNode):
+    bl_idname = "CuteNPRLightingNode"
+    bl_label = "CuteNPR Lighting"
     npr_pass_kind = "npr_lighting"
 
     light_group: bpy.props.StringProperty(name="Light Group", default="")
@@ -75,9 +75,9 @@ class NPRLightingNode(_NPRBaseNode):
     )
 
     def init(self, context):
-        self.inputs.new("NPRTextureSocket", "Shadow Atlas")
-        self.outputs.new("NPRTextureSocket", "Lit Color")
-        self.outputs.new("NPRTextureSocket", "Shadow Mask")
+        self.inputs.new("CuteNPRTextureSocket", "Shadow Atlas")
+        self.outputs.new("CuteNPRTextureSocket", "Lit Color")
+        self.outputs.new("CuteNPRTextureSocket", "Shadow Mask")
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "light_group")
@@ -92,36 +92,36 @@ class NPRLightingNode(_NPRBaseNode):
             "light_group": self.light_group,
             "cel_bands": float(self.cel_bands),
             "cel_smoothness": float(self.cel_smoothness),
-            "ambient_color": [0.24, 0.28, 0.38, 0.75],
-            "cast_shadow_tint": [0.78, 0.80, 0.92, 1.0],
+            "ambient_color": [0.22, 0.25, 0.36, 0.70],
+            "cast_shadow_tint": [0.70, 0.72, 0.88, 1.0],
             "rim_boost": float(self.rim_boost),
             "specular_boost": float(self.specular_boost),
             "cast_shadow_strength": float(self.cast_shadow_strength),
         }
 
 
-class NPREdgeDetectNode(_NPRBaseNode):
-    bl_idname = "NPREdgeDetectNode"
+class CuteNPREdgeDetectNode(_CuteNPRBaseNode):
+    bl_idname = "CuteNPREdgeDetectNode"
     bl_label = "Edge Detect"
     npr_pass_kind = "edge_detect"
 
     line_thickness: bpy.props.FloatProperty(name="Thickness", default=1.1, min=0.5, max=5.0)
-    depth_threshold: bpy.props.FloatProperty(name="Depth Threshold", default=0.14, min=0.01, max=2.0)
-    normal_threshold: bpy.props.FloatProperty(name="Normal Threshold", default=0.65, min=0.05, max=2.0)
-    id_weight: bpy.props.FloatProperty(name="ID Weight", default=0.95, min=0.0, max=2.0)
+    depth_threshold: bpy.props.FloatProperty(name="Depth Threshold", default=0.16, min=0.01, max=2.0)
+    normal_threshold: bpy.props.FloatProperty(name="Normal Threshold", default=0.70, min=0.05, max=2.0)
+    id_weight: bpy.props.FloatProperty(name="ID Weight", default=0.90, min=0.0, max=2.0)
     outline_color: bpy.props.FloatVectorProperty(
         name="Outline Color",
         subtype="COLOR",
         size=4,
         min=0.0,
         max=1.0,
-        default=(0.05, 0.04, 0.08, 0.92),
+        default=(0.06, 0.04, 0.09, 0.92),
     )
 
     def init(self, context):
-        self.inputs.new("NPRTextureSocket", "Color")
-        self.outputs.new("NPRTextureSocket", "Color")
-        self.outputs.new("NPRTextureSocket", "Edge Mask")
+        self.inputs.new("CuteNPRTextureSocket", "Color")
+        self.outputs.new("CuteNPRTextureSocket", "Color")
+        self.outputs.new("CuteNPRTextureSocket", "Edge Mask")
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "line_thickness")
@@ -140,8 +140,8 @@ class NPREdgeDetectNode(_NPRBaseNode):
         }
 
 
-class NPRStylizeNode(_NPRBaseNode):
-    bl_idname = "NPRStylizeNode"
+class CuteNPRStylizeNode(_CuteNPRBaseNode):
+    bl_idname = "CuteNPRStylizeNode"
     bl_label = "Stylize"
     npr_pass_kind = "stylize"
 
@@ -157,15 +157,15 @@ class NPRStylizeNode(_NPRBaseNode):
     )
     radius: bpy.props.FloatProperty(name="Radius", default=3.0, min=1.0, max=5.0)
     strength: bpy.props.FloatProperty(name="Strength", default=0.9, min=0.0, max=1.0)
-    scale: bpy.props.FloatProperty(name="Scale", default=12.0, min=1.0, max=64.0)
+    scale: bpy.props.FloatProperty(name="Scale", default=10.0, min=1.0, max=64.0)
     paper_tint: bpy.props.FloatVectorProperty(
         name="Paper Tint", subtype="COLOR", size=4, min=0.0, max=2.0, default=(1.0, 0.98, 0.94, 1.0)
     )
 
     def init(self, context):
-        self.inputs.new("NPRTextureSocket", "Color")
-        self.inputs.new("NPRTextureSocket", "Shadow Mask")
-        self.outputs.new("NPRTextureSocket", "Color")
+        self.inputs.new("CuteNPRTextureSocket", "Color")
+        self.inputs.new("CuteNPRTextureSocket", "Shadow Mask")
+        self.outputs.new("CuteNPRTextureSocket", "Color")
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "mode")
@@ -184,26 +184,26 @@ class NPRStylizeNode(_NPRBaseNode):
         }
 
 
-class NPRForwardAlphaNode(_NPRBaseNode):
-    bl_idname = "NPRForwardAlphaNode"
+class CuteNPRForwardAlphaNode(_CuteNPRBaseNode):
+    bl_idname = "CuteNPRForwardAlphaNode"
     bl_label = "Forward Alpha"
     npr_pass_kind = "forward_alpha"
 
     def init(self, context):
-        self.inputs.new("NPRTextureSocket", "Color")
-        self.outputs.new("NPRTextureSocket", "Color")
+        self.inputs.new("CuteNPRTextureSocket", "Color")
+        self.outputs.new("CuteNPRTextureSocket", "Color")
 
 
-class NPRTaaNode(_NPRBaseNode):
-    bl_idname = "NPRTaaNode"
+class CuteNPRTaaNode(_CuteNPRBaseNode):
+    bl_idname = "CuteNPRTaaNode"
     bl_label = "Temporal AA"
     npr_pass_kind = "taa"
 
     blend_factor: bpy.props.FloatProperty(name="History Blend", default=0.82, min=0.0, max=0.98)
 
     def init(self, context):
-        self.inputs.new("NPRTextureSocket", "Color")
-        self.outputs.new("NPRTextureSocket", "Color")
+        self.inputs.new("CuteNPRTextureSocket", "Color")
+        self.outputs.new("CuteNPRTextureSocket", "Color")
 
     def draw_buttons(self, context, layout):
         layout.prop(self, "blend_factor")
@@ -212,27 +212,27 @@ class NPRTaaNode(_NPRBaseNode):
         return {"blend_factor": float(self.blend_factor)}
 
 
-class NPROutputNode(_NPRBaseNode):
-    bl_idname = "NPROutputNode"
+class CuteNPROutputNode(_CuteNPRBaseNode):
+    bl_idname = "CuteNPROutputNode"
     bl_label = "Render Output"
     npr_pass_kind = "output"
 
     def init(self, context):
-        self.inputs.new("NPRTextureSocket", "Combined")
-        self.inputs.new("NPRTextureSocket", "NPR_Edges")
-        self.inputs.new("NPRTextureSocket", "NPR_ShadowMask")
+        self.inputs.new("CuteNPRTextureSocket", "Combined")
+        self.inputs.new("CuteNPRTextureSocket", "CuteNPR_Edges")
+        self.inputs.new("CuteNPRTextureSocket", "CuteNPR_ShadowMask")
 
     def add_aov_socket(self, aov_name: str):
         if aov_name not in self.inputs:
-            self.inputs.new("NPRTextureSocket", aov_name)
+            self.inputs.new("CuteNPRTextureSocket", aov_name)
 
 
 def _node_res_name(node, socket_name: str) -> str:
     safe_id = re.sub(r"[^A-Za-z0-9_]", "_", node.name)
     safe_sock = re.sub(r"[^A-Za-z0-9_]", "_", socket_name)
-    if node.bl_idname == "NPRShadowsNode":
+    if node.bl_idname == "CuteNPRShadowsNode":
         return "shadow_atlas"
-    if node.bl_idname == "NPRGBufferNode":
+    if node.bl_idname == "CuteNPRGBufferNode":
         return {
             "Albedo": "g_albedo",
             "Normal": "g_normal",
@@ -250,8 +250,8 @@ def _resolve_input_res(node, socket_name: str, default: str) -> str:
     return default
 
 
-def serialize_graph(node_tree: NPRRenderGraphTree | None, use_taa: bool = True) -> dict[str, Any]:
-    """Compile an NPRRenderGraphTree into render_graph.schema.json dict."""
+def serialize_graph(node_tree: CuteNPRRenderGraphTree | None, use_taa: bool = True) -> dict[str, Any]:
+    """Compile a CuteNPRRenderGraphTree into render_graph.schema.json dict."""
     if node_tree is None:
         return {}
 
@@ -271,8 +271,8 @@ def serialize_graph(node_tree: NPRRenderGraphTree | None, use_taa: bool = True) 
             seen_res.add(name)
             resources.append({"name": name, "format": fmt})
 
-    has_shadows = any(n.bl_idname == "NPRShadowsNode" for n in node_tree.nodes)
-    has_gbuffer = any(n.bl_idname == "NPRGBufferNode" for n in node_tree.nodes)
+    has_shadows = any(n.bl_idname == "CuteNPRShadowsNode" for n in node_tree.nodes)
+    has_gbuffer = any(n.bl_idname == "CuteNPRGBufferNode" for n in node_tree.nodes)
 
     if not has_shadows:
         passes.append(
@@ -421,9 +421,9 @@ def serialize_graph(node_tree: NPRRenderGraphTree | None, use_taa: bool = True) 
 
     final_output = "g_albedo"
     aovs: dict[str, str] = {
-        "NPR_Albedo": "g_albedo",
-        "NPR_Normal": "g_normal",
-        "NPR_Depth": "g_depth",
+        "CuteNPR_Albedo": "g_albedo",
+        "CuteNPR_Normal": "g_normal",
+        "CuteNPR_Depth": "g_depth",
     }
     if out_node is not None:
         comb_inp = out_node.inputs.get("Combined")
@@ -444,26 +444,26 @@ def serialize_graph(node_tree: NPRRenderGraphTree | None, use_taa: bool = True) 
 
 
 _BUILTIN_NODES = (
-    NPRTextureSocket,
-    NPRRenderGraphTree,
-    NPRShadowsNode,
-    NPRGBufferNode,
-    NPRLightingNode,
-    NPREdgeDetectNode,
-    NPRStylizeNode,
-    NPRForwardAlphaNode,
-    NPRTaaNode,
-    NPROutputNode,
+    CuteNPRTextureSocket,
+    CuteNPRRenderGraphTree,
+    CuteNPRShadowsNode,
+    CuteNPRGBufferNode,
+    CuteNPRLightingNode,
+    CuteNPREdgeDetectNode,
+    CuteNPRStylizeNode,
+    CuteNPRForwardAlphaNode,
+    CuteNPRTaaNode,
+    CuteNPROutputNode,
 )
 
-_CATEGORY_ID = "NPR_GRAPH_CATEGORIES"
+_CATEGORY_ID = "CUTENPR_GRAPH_CATEGORIES"
 _CATEGORIES_REGISTERED = False
 
 
-class NPRNodeCategory(NodeCategory):
+class CuteNPRNodeCategory(NodeCategory):
     @classmethod
     def poll(cls, context):
-        return context.space_data.tree_type == "NPRRenderGraphTree"
+        return context.space_data.tree_type == "CuteNPRRenderGraphTree"
 
 
 def refresh_node_categories(custom_node_classes: list[type]) -> None:
@@ -476,23 +476,23 @@ def refresh_node_categories(custom_node_classes: list[type]) -> None:
         _CATEGORIES_REGISTERED = False
 
     core_items = [
-        NodeItem("NPRShadowsNode"),
-        NodeItem("NPRGBufferNode"),
-        NodeItem("NPRLightingNode"),
-        NodeItem("NPREdgeDetectNode"),
-        NodeItem("NPRStylizeNode"),
-        NodeItem("NPRForwardAlphaNode"),
-        NodeItem("NPRTaaNode"),
-        NodeItem("NPROutputNode"),
+        NodeItem("CuteNPRShadowsNode"),
+        NodeItem("CuteNPRGBufferNode"),
+        NodeItem("CuteNPRLightingNode"),
+        NodeItem("CuteNPREdgeDetectNode"),
+        NodeItem("CuteNPRStylizeNode"),
+        NodeItem("CuteNPRForwardAlphaNode"),
+        NodeItem("CuteNPRTaaNode"),
+        NodeItem("CuteNPROutputNode"),
     ]
     cat_map: dict[str, list[NodeItem]] = {}
     for cls in custom_node_classes:
         cat = getattr(cls, "wgsl_category", "Custom WGSL")
         cat_map.setdefault(cat, []).append(NodeItem(cls.bl_idname))
 
-    categories = [NPRNodeCategory("NPR_CORE", "NPR Passes", items=core_items)]
+    categories = [CuteNPRNodeCategory("CUTENPR_CORE", "CuteNPR Passes", items=core_items)]
     for idx, (cat_name, items) in enumerate(sorted(cat_map.items())):
-        categories.append(NPRNodeCategory(f"NPR_CUSTOM_{idx}", cat_name, items=items))
+        categories.append(CuteNPRNodeCategory(f"CUTENPR_CUSTOM_{idx}", cat_name, items=items))
 
     nodeitems_utils.register_node_categories(_CATEGORY_ID, categories)
     _CATEGORIES_REGISTERED = True

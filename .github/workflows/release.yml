@@ -1,4 +1,4 @@
-name: Build & Release Blender Extension
+name: Build & Release CuteNPR Blender Extension
 
 on:
   push:
@@ -17,19 +17,19 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x64
-            bin_name: npr-engine.exe
+            bin_name: cutenpr-engine.exe
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             platform: linux-x64
-            bin_name: npr-engine
+            bin_name: cutenpr-engine
           - os: macos-14
             target: aarch64-apple-darwin
             platform: macos-arm64
-            bin_name: npr-engine
+            bin_name: cutenpr-engine
           - os: macos-15-intel
             target: x86_64-apple-darwin
             platform: macos-x64
-            bin_name: npr-engine
+            bin_name: cutenpr-engine
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -85,17 +85,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libxrender1 libxi6 libxkbcommon0 libsm6 libgl1
 
-      - name: Build unified & per-platform extension packages
+      - name: Build per-platform extension packages
         run: |
           cp -r engine/shaders addon/shaders
           mkdir -p dist
           for plat in windows-x64 linux-x64 macos-arm64 macos-x64; do
-            rm -f addon/bin/npr-engine addon/bin/npr-engine.exe
+            rm -f addon/bin/cutenpr-engine addon/bin/cutenpr-engine.exe
             cp staged_bins/engine-${plat}/* addon/bin/
-            chmod +x addon/bin/npr-engine* || true
+            chmod +x addon/bin/cutenpr-engine* || true
             /tmp/blender/blender --factory-startup --command extension validate addon
             /tmp/blender/blender --factory-startup --command extension build --source-dir addon --output-dir dist
-            mv dist/npr_render_engine-*.zip dist/npr_render_engine-${plat}.zip
+            mv dist/cute_npr-*.zip dist/cute_npr-${plat}.zip
           done
 
       - name: Run software-adapter visual tests on Linux Lavapipe
@@ -103,10 +103,11 @@ jobs:
           BLENDER_EXE: /tmp/blender/blender
           NPR_FORCE_SOFTWARE: "1"
         run: |
-          rm -f addon/bin/npr-engine addon/bin/npr-engine.exe
-          cp staged_bins/engine-linux-x64/npr-engine addon/bin/npr-engine
-          chmod +x addon/bin/npr-engine
+          rm -f addon/bin/cutenpr-engine addon/bin/cutenpr-engine.exe
+          cp staged_bins/engine-linux-x64/cutenpr-engine addon/bin/cutenpr-engine
+          chmod +x addon/bin/cutenpr-engine
           python3 tests/test_protocol_and_addon.py
+          python3 tests/test_edge_cases.py
           /tmp/blender/blender --factory-startup --background --python tests/generate_scenes.py
           python3 tests/verify.py --scene suzanne --verify-gbuffer
           python3 tests/verify.py --verify-phase2
