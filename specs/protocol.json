@@ -1,0 +1,226 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://npr-render-engine.local/specs/protocol.json",
+  "title": "NPR Render Engine IPC Protocol",
+  "description": "Length-prefixed (u32 little-endian) MessagePack frames over Windows Named Pipe or Unix Domain Socket, paired with double-buffered OS Shared Memory pixel slots.",
+  "transport": {
+    "framing": "u32_le_length_prefix",
+    "max_frame_bytes": 268435456,
+    "encoding": "messagepack_named_maps",
+    "control_channel": {
+      "windows": "\\\\.\\pipe\\<ipc_name>",
+      "unix": "/tmp/<ipc_name>.sock"
+    },
+    "pixel_channel": {
+      "windows": "CreateFileMappingW / OpenFileMappingW (shm_name, <= 28 chars)",
+      "unix": "POSIX shm_open (/<shm_name>, <= 28 chars)",
+      "slots": 2,
+      "pixel_formats": {
+        "rgba8": { "channels": 4, "bytes_per_channel": 1, "bytes_per_pixel": 4 },
+        "rgba32f": { "channels": 4, "bytes_per_channel": 4, "bytes_per_pixel": 16 }
+      }
+    }
+  },
+  "$defs": {
+    "ClientMessage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "width", "height", "shm_name", "pixel_format", "max_aovs"],
+          "properties": {
+            "type": { "const": "InitSession" },
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 },
+            "shm_name": { "type": "string", "maxLength": 28 },
+            "pixel_format": { "enum": ["rgba8", "rgba32f"] },
+            "max_aovs": { "type": "integer", "minimum": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "mesh_id", "geometry_hash", "positions_f32", "normals_f32", "uvs_f32", "indices_u32"],
+          "properties": {
+            "type": { "const": "UpdateMesh" },
+            "mesh_id": { "type": "integer" },
+            "geometry_hash": { "type": "integer" },
+            "positions_f32": { "type": "string", "contentEncoding": "binary" },
+            "normals_f32": { "type": "string", "contentEncoding": "binary" },
+            "uvs_f32": { "type": "string", "contentEncoding": "binary" },
+            "indices_u32": { "type": "string", "contentEncoding": "binary" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "texture_id", "hash", "width", "height", "rgba8"],
+          "properties": {
+            "type": { "const": "UpdateTexture" },
+            "texture_id": { "type": "integer" },
+            "hash": { "type": "integer" },
+            "width": { "type": "integer", "minimum": 1 },
+            "height": { "type": "integer", "minimum": 1 },
+            "rgba8": { "type": "string", "contentEncoding": "binary" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "instances"],
+          "properties": {
+            "type": { "const": "UpdateInstances" },
+            "instances": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["obj_id", "mesh_id", "material_id", "transform_mat4"],
+                "properties": {
+                  "obj_id": { "type": "integer" },
+                  "mesh_id": { "type": "integer" },
+                  "material_id": { "type": "integer" },
+                  "transform_mat4": { "type": "array", "items": { "type": "number" }, "minItems": 16, "maxItems": 16 }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "material_id", "base_color", "emission_color", "emission_strength", "roughness", "metallic", "alpha", "alpha_mode", "alpha_clip_threshold", "texture_id", "ramp_params"],
+          "properties": {
+            "type": { "const": "UpdateMaterial" },
+            "material_id": { "type": "integer" },
+            "base_color": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+            "emission_color": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "emission_strength": { "type": "number" },
+            "roughness": { "type": "number" },
+            "metallic": { "type": "number" },
+            "alpha": { "type": "number" },
+            "alpha_mode": { "enum": ["opaque", "clip", "blend"] },
+            "alpha_clip_threshold": { "type": "number" },
+            "texture_id": { "type": ["integer", "null"] },
+            "ramp_params": {
+              "type": "object",
+              "required": ["shadow_tint", "rim_color", "rim_threshold", "rim_intensity", "specular_threshold", "specular_intensity", "cel_bands", "cel_smoothness", "outline_color"],
+              "properties": {
+                "shadow_tint": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                "rim_color": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                "rim_threshold": { "type": "number" },
+                "rim_intensity": { "type": "number" },
+                "specular_threshold": { "type": "number" },
+                "specular_intensity": { "type": "number" },
+                "cel_bands": { "type": "integer", "minimum": 1 },
+                "cel_smoothness": { "type": "number" },
+                "outline_color": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+              }
+            },
+            "custom_wgsl_path": { "type": ["string", "null"] }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "lights"],
+          "properties": {
+            "type": { "const": "UpdateLights" },
+            "lights": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["id", "kind", "position", "direction", "color", "intensity", "spot_size", "spot_blend", "light_group", "cast_shadow"],
+                "properties": {
+                  "id": { "type": "integer" },
+                  "kind": { "enum": ["sun", "point", "spot", "area"] },
+                  "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                  "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                  "color": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                  "intensity": { "type": "number" },
+                  "spot_size": { "type": "number" },
+                  "spot_blend": { "type": "number" },
+                  "light_group": { "type": "string" },
+                  "cast_shadow": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "view_mat4", "proj_mat4", "near", "far", "is_ortho", "jitter_xy"],
+          "properties": {
+            "type": { "const": "UpdateCamera" },
+            "view_mat4": { "type": "array", "items": { "type": "number" }, "minItems": 16, "maxItems": 16 },
+            "proj_mat4": { "type": "array", "items": { "type": "number" }, "minItems": 16, "maxItems": 16 },
+            "near": { "type": "number" },
+            "far": { "type": "number" },
+            "is_ortho": { "type": "boolean" },
+            "jitter_xy": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "graph_json"],
+          "properties": {
+            "type": { "const": "SetRenderGraph" },
+            "graph_json": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "frame_id", "target_slot", "requested_aovs", "reset_history"],
+          "properties": {
+            "type": { "const": "RenderFrame" },
+            "frame_id": { "type": "integer", "minimum": 0 },
+            "target_slot": { "type": "integer", "minimum": 0, "maximum": 1 },
+            "requested_aovs": { "type": "array", "items": { "type": "string" } },
+            "reset_history": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "Shutdown" }
+          }
+        }
+      ]
+    },
+    "ServerMessage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["type", "ok", "message"],
+          "properties": {
+            "type": { "const": "Ack" },
+            "ok": { "type": "boolean" },
+            "message": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["type", "frame_id", "slot", "render_time_ms", "shader_errors", "aov_offsets", "hot_reloaded"],
+          "properties": {
+            "type": { "const": "FrameReady" },
+            "frame_id": { "type": "integer" },
+            "slot": { "type": "integer" },
+            "render_time_ms": { "type": "number" },
+            "shader_errors": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["file", "line", "column", "message"],
+                "properties": {
+                  "file": { "type": "string" },
+                  "line": { "type": "integer" },
+                  "column": { "type": "integer" },
+                  "message": { "type": "string" }
+                }
+              }
+            },
+            "aov_offsets": {
+              "type": "object",
+              "additionalProperties": { "type": "integer" }
+            },
+            "hot_reloaded": { "type": "boolean" }
+          }
+        }
+      ]
+    }
+  }
+}

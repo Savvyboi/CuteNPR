@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://npr-render-engine.local/specs/render_graph.schema.json",
+  "title": "NPR Declarative Render Graph",
+  "type": "object",
+  "required": ["name", "passes", "final_output"],
+  "properties": {
+    "name": { "type": "string" },
+    "resources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "format"],
+        "properties": {
+          "name": { "type": "string" },
+          "format": {
+            "enum": ["Rgba8Unorm", "Rgba8UnormSrgb", "Rgba16Float", "Rgba32Float", "Rg16Float", "Rg32Uint", "Depth32Float"]
+          },
+          "scale": { "type": "number", "default": 1.0 }
+        }
+      }
+    },
+    "passes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "inputs", "outputs"],
+        "properties": {
+          "id": { "type": "string" },
+          "kind": {
+            "enum": ["shadows", "gbuffer", "npr_lighting", "edge_detect", "stylize", "forward_alpha", "taa", "custom_wgsl"]
+          },
+          "enabled": { "type": "boolean", "default": true },
+          "inputs": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "outputs": {
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "wgsl_path": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "final_output": { "type": "string" },
+    "aovs": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    }
+  }
+}

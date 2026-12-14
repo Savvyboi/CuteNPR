@@ -1,0 +1,125 @@
+name: Build & Release Blender Extension
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-and-build-engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x64
+            bin_name: npr-engine.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x64
+            bin_name: npr-engine
+          - os: macos-14
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+            bin_name: npr-engine
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: macos-x64
+            bin_name: npr-engine
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux Vulkan software rasterizer (Lavapipe)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1
+
+      - name: Run Rust unit tests
+        working-directory: engine
+        run: cargo test --locked || cargo test
+
+      - name: Build release binary
+        working-directory: engine
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Stage platform binary
+        shell: bash
+        run: |
+          mkdir -p staged/${{ matrix.platform }}
+          cp engine/target/${{ matrix.target }}/release/${{ matrix.bin_name }} staged/${{ matrix.platform }}/${{ matrix.bin_name }}
+
+      - name: Upload engine binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.platform }}
+          path: staged/${{ matrix.platform }}/${{ matrix.bin_name }}
+
+  package-extension:
+    needs: test-and-build-engine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: staged_bins
+
+      - name: Install Blender 5.1 & Python deps for CI verification
+        run: |
+          curl -L -o blender.tar.xz https://download.blender.org/release/Blender5.1/blender-5.1.0-linux-x64.tar.xz
+          mkdir -p /tmp/blender
+          tar -xf blender.tar.xz -C /tmp/blender --strip-components=1
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libxrender1 libxi6 libxkbcommon0 libsm6 libgl1
+
+      - name: Build unified & per-platform extension packages
+        run: |
+          cp -r engine/shaders addon/shaders
+          mkdir -p dist
+          for plat in windows-x64 linux-x64 macos-arm64 macos-x64; do
+            rm -f addon/bin/npr-engine addon/bin/npr-engine.exe
+            cp staged_bins/engine-${plat}/* addon/bin/
+            chmod +x addon/bin/npr-engine* || true
+            /tmp/blender/blender --factory-startup --command extension validate addon
+            /tmp/blender/blender --factory-startup --command extension build --source-dir addon --output-dir dist
+            mv dist/npr_render_engine-*.zip dist/npr_render_engine-${plat}.zip
+          done
+
+      - name: Run software-adapter visual tests on Linux Lavapipe
+        env:
+          BLENDER_EXE: /tmp/blender/blender
+          NPR_FORCE_SOFTWARE: "1"
+        run: |
+          rm -f addon/bin/npr-engine addon/bin/npr-engine.exe
+          cp staged_bins/engine-linux-x64/npr-engine addon/bin/npr-engine
+          chmod +x addon/bin/npr-engine
+          python3 tests/test_protocol_and_addon.py
+          /tmp/blender/blender --factory-startup --background --python tests/generate_scenes.py
+          python3 tests/verify.py --scene suzanne --verify-gbuffer
+          python3 tests/verify.py --verify-phase2
+          python3 tests/verify.py --verify-phase3
+
+      - name: Upload Blender Extension archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-extension-zips
+          path: dist/*.zip
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip

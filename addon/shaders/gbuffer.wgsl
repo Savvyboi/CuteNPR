@@ -1,0 +1,121 @@
+struct CameraUniform {
+    view: mat4x4<f32>,
+    proj: mat4x4<f32>,
+    view_proj: mat4x4<f32>,
+    inv_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    unjittered_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    near_far_ortho_jitter: vec4<f32>,
+    resolution_info: vec4<f32>,
+};
+
+struct InstanceUniform {
+    model: mat4x4<f32>,
+    prev_model: mat4x4<f32>,
+    normal_mat: mat4x4<f32>,
+    ids: vec4<u32>, // obj_id, mat_slot, mat_id_low, alpha_mode
+};
+
+struct MaterialGpu {
+    base_color: vec4<f32>,
+    emission_color_strength: vec4<f32>,
+    shadow_tint: vec4<f32>,
+    rim_color: vec4<f32>,
+    outline_color: vec4<f32>,
+    surface_params: vec4<f32>, // roughness, metallic, alpha, alpha_clip_threshold
+    npr_params: vec4<f32>,
+    flags: vec4<f32>,          // cel_bands, cel_smoothness, alpha_mode, has_texture
+};
+
+@group(0) @binding(0)
+var<uniform> cam: CameraUniform;
+
+@group(0) @binding(1)
+var<storage, read> materials: array<MaterialGpu>;
+
+@group(0) @binding(2)
+var<storage, read> instances: array<InstanceUniform>;
+
+@group(1) @binding(0)
+var albedo_tex: texture_2d<f32>;
+
+@group(1) @binding(1)
+var albedo_sampler: sampler;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) view_normal: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) curr_clip: vec4<f32>,
+    @location(3) prev_clip: vec4<f32>,
+    @location(4) @interpolate(flat) inst_idx: u32,
+};
+
+@vertex
+fn vs_main(in: VsIn, @builtin(instance_index) inst_idx: u32) -> VsOut {
+    let inst = instances[inst_idx];
+    let world_pos = inst.model * vec4<f32>(in.pos, 1.0);
+    let prev_world = inst.prev_model * vec4<f32>(in.pos, 1.0);
+
+    let world_n = normalize((inst.normal_mat * vec4<f32>(in.normal, 0.0)).xyz);
+    let view_n = normalize((cam.view * vec4<f32>(world_n, 0.0)).xyz);
+
+    var out: VsOut;
+    out.pos = cam.view_proj * world_pos;
+    out.view_normal = view_n;
+    out.uv = in.uv;
+    out.curr_clip = cam.unjittered_view_proj * world_pos;
+    out.prev_clip = cam.prev_view_proj * prev_world;
+    out.inst_idx = inst_idx;
+    return out;
+}
+
+struct GBufferOut {
+    @location(0) albedo: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) ids: vec2<u32>,
+    @location(3) motion: vec2<f32>,
+};
+
+@fragment
+fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
+    let inst = instances[in.inst_idx];
+    let mat = materials[inst.ids.y];
+    let tex_uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+    let tex_sample = textureSample(albedo_tex, albedo_sampler, tex_uv);
+
+    let base_rgb = mat.base_color.rgb * select(vec3<f32>(1.0), tex_sample.rgb, mat.flags.w > 0.5);
+    let alpha = mat.surface_params.z * select(1.0, tex_sample.a, mat.flags.w > 0.5);
+
+    if inst.ids.w == 1u && alpha < mat.surface_params.w {
+        discard;
+    }
+
+    var n = normalize(in.view_normal);
+    if !is_front {
+        n = -n;
+    }
+
+    let dnx = dpdx(n);
+    let dny = dpdy(n);
+    let curvature = clamp(length(dnx) + length(dny), 0.0, 4.0);
+
+    let curr_ndc = in.curr_clip.xy / max(in.curr_clip.w, 1e-6);
+    let prev_ndc = in.prev_clip.xy / max(in.prev_clip.w, 1e-6);
+    let curr_uv = vec2<f32>(curr_ndc.x * 0.5 + 0.5, 0.5 - curr_ndc.y * 0.5);
+    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+
+    var out: GBufferOut;
+    out.albedo = vec4<f32>(base_rgb, alpha);
+    out.normal = vec4<f32>(n, curvature);
+    out.ids = vec2<u32>(inst.ids.x, inst.ids.y);
+    out.motion = curr_uv - prev_uv;
+    return out;
+}

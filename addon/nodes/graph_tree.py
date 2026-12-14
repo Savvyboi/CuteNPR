@@ -1,0 +1,516 @@
+"""Custom NPR Render Graph NodeTree, built-in pass nodes, and JSON serializer."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import bpy
+import nodeitems_utils
+from nodeitems_utils import NodeCategory, NodeItem
+
+
+class NPRTextureSocket(bpy.types.NodeSocket):
+    bl_idname = "NPRTextureSocket"
+    bl_label = "Texture"
+
+    def draw(self, context, layout, node, text):
+        layout.label(text=text)
+
+    def draw_color(self, context, node):
+        return (0.32, 0.72, 0.96, 1.0)
+
+
+class NPRRenderGraphTree(bpy.types.NodeTree):
+    bl_idname = "NPRRenderGraphTree"
+    bl_label = "NPR Render Graph"
+    bl_icon = "NODETREE"
+
+    def update(self):
+        for window in bpy.context.window_manager.windows:
+            for area in window.screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+
+
+class _NPRBaseNode(bpy.types.Node):
+    @classmethod
+    def poll(cls, ntree):
+        return ntree.bl_idname == "NPRRenderGraphTree"
+
+
+class NPRShadowsNode(_NPRBaseNode):
+    bl_idname = "NPRShadowsNode"
+    bl_label = "Shadow Atlas"
+    npr_pass_kind = "shadows"
+
+    def init(self, context):
+        self.outputs.new("NPRTextureSocket", "Shadow Atlas")
+
+
+class NPRGBufferNode(_NPRBaseNode):
+    bl_idname = "NPRGBufferNode"
+    bl_label = "G-Buffer"
+    npr_pass_kind = "gbuffer"
+
+    def init(self, context):
+        self.outputs.new("NPRTextureSocket", "Albedo")
+        self.outputs.new("NPRTextureSocket", "Normal")
+        self.outputs.new("NPRTextureSocket", "Depth")
+        self.outputs.new("NPRTextureSocket", "Motion")
+
+
+class NPRLightingNode(_NPRBaseNode):
+    bl_idname = "NPRLightingNode"
+    bl_label = "NPR Lighting"
+    npr_pass_kind = "npr_lighting"
+
+    light_group: bpy.props.StringProperty(name="Light Group", default="")
+    cel_bands: bpy.props.FloatProperty(name="Cel Bands", default=2.0, min=1.0, max=8.0)
+    cel_smoothness: bpy.props.FloatProperty(name="Smoothness", default=0.03, min=0.0, max=0.5)
+    rim_boost: bpy.props.FloatProperty(name="Rim Boost", default=1.1, min=0.0, max=4.0)
+    specular_boost: bpy.props.FloatProperty(name="Specular Boost", default=1.0, min=0.0, max=4.0)
+    cast_shadow_strength: bpy.props.FloatProperty(
+        name="Cast Shadow", default=0.85, min=0.0, max=1.0
+    )
+
+    def init(self, context):
+        self.inputs.new("NPRTextureSocket", "Shadow Atlas")
+        self.outputs.new("NPRTextureSocket", "Lit Color")
+        self.outputs.new("NPRTextureSocket", "Shadow Mask")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "light_group")
+        layout.prop(self, "cel_bands")
+        layout.prop(self, "cel_smoothness")
+        layout.prop(self, "rim_boost")
+        layout.prop(self, "specular_boost")
+        layout.prop(self, "cast_shadow_strength")
+
+    def to_params(self) -> dict[str, Any]:
+        return {
+            "light_group": self.light_group,
+            "cel_bands": float(self.cel_bands),
+            "cel_smoothness": float(self.cel_smoothness),
+            "ambient_color": [0.24, 0.28, 0.38, 0.75],
+            "cast_shadow_tint": [0.78, 0.80, 0.92, 1.0],
+            "rim_boost": float(self.rim_boost),
+            "specular_boost": float(self.specular_boost),
+            "cast_shadow_strength": float(self.cast_shadow_strength),
+        }
+
+
+class NPREdgeDetectNode(_NPRBaseNode):
+    bl_idname = "NPREdgeDetectNode"
+    bl_label = "Edge Detect"
+    npr_pass_kind = "edge_detect"
+
+    line_thickness: bpy.props.FloatProperty(name="Thickness", default=1.1, min=0.5, max=5.0)
+    depth_threshold: bpy.props.FloatProperty(name="Depth Threshold", default=0.14, min=0.01, max=2.0)
+    normal_threshold: bpy.props.FloatProperty(name="Normal Threshold", default=0.65, min=0.05, max=2.0)
+    id_weight: bpy.props.FloatProperty(name="ID Weight", default=0.95, min=0.0, max=2.0)
+    outline_color: bpy.props.FloatVectorProperty(
+        name="Outline Color",
+        subtype="COLOR",
+        size=4,
+        min=0.0,
+        max=1.0,
+        default=(0.05, 0.04, 0.08, 0.92),
+    )
+
+    def init(self, context):
+        self.inputs.new("NPRTextureSocket", "Color")
+        self.outputs.new("NPRTextureSocket", "Color")
+        self.outputs.new("NPRTextureSocket", "Edge Mask")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "line_thickness")
+        layout.prop(self, "depth_threshold")
+        layout.prop(self, "normal_threshold")
+        layout.prop(self, "id_weight")
+        layout.prop(self, "outline_color")
+
+    def to_params(self) -> dict[str, Any]:
+        return {
+            "line_thickness": float(self.line_thickness),
+            "depth_threshold": float(self.depth_threshold),
+            "normal_threshold": float(self.normal_threshold),
+            "id_weight": float(self.id_weight),
+            "outline_color": [float(x) for x in self.outline_color],
+        }
+
+
+class NPRStylizeNode(_NPRBaseNode):
+    bl_idname = "NPRStylizeNode"
+    bl_label = "Stylize"
+    npr_pass_kind = "stylize"
+
+    mode: bpy.props.EnumProperty(
+        name="Mode",
+        items=[
+            ("passthrough", "Passthrough", "Color grade / paper tint only"),
+            ("kuwahara", "Kuwahara", "Painterly brush filter"),
+            ("hatching", "Hatching", "Anchored cross-hatching"),
+            ("halftone", "Halftone", "Screen-space halftone dots"),
+        ],
+        default="kuwahara",
+    )
+    radius: bpy.props.FloatProperty(name="Radius", default=3.0, min=1.0, max=5.0)
+    strength: bpy.props.FloatProperty(name="Strength", default=0.9, min=0.0, max=1.0)
+    scale: bpy.props.FloatProperty(name="Scale", default=12.0, min=1.0, max=64.0)
+    paper_tint: bpy.props.FloatVectorProperty(
+        name="Paper Tint", subtype="COLOR", size=4, min=0.0, max=2.0, default=(1.0, 0.98, 0.94, 1.0)
+    )
+
+    def init(self, context):
+        self.inputs.new("NPRTextureSocket", "Color")
+        self.inputs.new("NPRTextureSocket", "Shadow Mask")
+        self.outputs.new("NPRTextureSocket", "Color")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "mode")
+        layout.prop(self, "radius")
+        layout.prop(self, "strength")
+        layout.prop(self, "scale")
+        layout.prop(self, "paper_tint")
+
+    def to_params(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "radius": float(self.radius),
+            "strength": float(self.strength),
+            "scale": float(self.scale),
+            "paper_tint": [float(x) for x in self.paper_tint],
+        }
+
+
+class NPRForwardAlphaNode(_NPRBaseNode):
+    bl_idname = "NPRForwardAlphaNode"
+    bl_label = "Forward Alpha"
+    npr_pass_kind = "forward_alpha"
+
+    def init(self, context):
+        self.inputs.new("NPRTextureSocket", "Color")
+        self.outputs.new("NPRTextureSocket", "Color")
+
+
+class NPRTaaNode(_NPRBaseNode):
+    bl_idname = "NPRTaaNode"
+    bl_label = "Temporal AA"
+    npr_pass_kind = "taa"
+
+    blend_factor: bpy.props.FloatProperty(name="History Blend", default=0.82, min=0.0, max=0.98)
+
+    def init(self, context):
+        self.inputs.new("NPRTextureSocket", "Color")
+        self.outputs.new("NPRTextureSocket", "Color")
+
+    def draw_buttons(self, context, layout):
+        layout.prop(self, "blend_factor")
+
+    def to_params(self) -> dict[str, Any]:
+        return {"blend_factor": float(self.blend_factor)}
+
+
+class NPROutputNode(_NPRBaseNode):
+    bl_idname = "NPROutputNode"
+    bl_label = "Render Output"
+    npr_pass_kind = "output"
+
+    def init(self, context):
+        self.inputs.new("NPRTextureSocket", "Combined")
+        self.inputs.new("NPRTextureSocket", "NPR_Edges")
+        self.inputs.new("NPRTextureSocket", "NPR_ShadowMask")
+
+    def add_aov_socket(self, aov_name: str):
+        if aov_name not in self.inputs:
+            self.inputs.new("NPRTextureSocket", aov_name)
+
+
+def _node_res_name(node, socket_name: str) -> str:
+    safe_id = re.sub(r"[^A-Za-z0-9_]", "_", node.name)
+    safe_sock = re.sub(r"[^A-Za-z0-9_]", "_", socket_name)
+    if node.bl_idname == "NPRShadowsNode":
+        return "shadow_atlas"
+    if node.bl_idname == "NPRGBufferNode":
+        return {
+            "Albedo": "g_albedo",
+            "Normal": "g_normal",
+            "Depth": "g_depth",
+            "Motion": "g_motion",
+        }.get(socket_name, "g_albedo")
+    return f"res_{safe_id}_{safe_sock}"
+
+
+def _resolve_input_res(node, socket_name: str, default: str) -> str:
+    inp = node.inputs.get(socket_name)
+    if inp is not None and inp.is_linked:
+        link = inp.links[0]
+        return _node_res_name(link.from_node, link.from_socket.name)
+    return default
+
+
+def serialize_graph(node_tree: NPRRenderGraphTree | None, use_taa: bool = True) -> dict[str, Any]:
+    """Compile an NPRRenderGraphTree into render_graph.schema.json dict."""
+    if node_tree is None:
+        return {}
+
+    passes: list[dict[str, Any]] = []
+    resources: list[dict[str, str]] = []
+    seen_res: set[str] = set()
+
+    def add_res(name: str, fmt: str = "Rgba16Float"):
+        if name not in seen_res and name not in {
+            "g_albedo",
+            "g_normal",
+            "g_ids",
+            "g_motion",
+            "g_depth",
+            "shadow_atlas",
+        }:
+            seen_res.add(name)
+            resources.append({"name": name, "format": fmt})
+
+    has_shadows = any(n.bl_idname == "NPRShadowsNode" for n in node_tree.nodes)
+    has_gbuffer = any(n.bl_idname == "NPRGBufferNode" for n in node_tree.nodes)
+
+    if not has_shadows:
+        passes.append(
+            {
+                "id": "auto_shadows",
+                "kind": "shadows",
+                "enabled": True,
+                "inputs": {},
+                "outputs": {"shadow_atlas": "shadow_atlas"},
+                "params": {},
+            }
+        )
+    if not has_gbuffer:
+        passes.append(
+            {
+                "id": "auto_gbuffer",
+                "kind": "gbuffer",
+                "enabled": True,
+                "inputs": {},
+                "outputs": {
+                    "albedo": "g_albedo",
+                    "normal": "g_normal",
+                    "ids": "g_ids",
+                    "motion": "g_motion",
+                    "depth": "g_depth",
+                },
+                "params": {},
+            }
+        )
+
+    out_node = None
+    for idx, node in enumerate(node_tree.nodes):
+        kind = getattr(node, "npr_pass_kind", None)
+        if kind is None:
+            continue
+        if kind == "output":
+            out_node = node
+            continue
+        pid = re.sub(r"[^A-Za-z0-9_]", "_", node.name) or f"pass_{idx}"
+
+        if kind == "shadows":
+            passes.append(
+                {
+                    "id": pid,
+                    "kind": "shadows",
+                    "enabled": True,
+                    "inputs": {},
+                    "outputs": {"shadow_atlas": "shadow_atlas"},
+                    "params": {},
+                }
+            )
+        elif kind == "gbuffer":
+            passes.append(
+                {
+                    "id": pid,
+                    "kind": "gbuffer",
+                    "enabled": True,
+                    "inputs": {},
+                    "outputs": {
+                        "albedo": "g_albedo",
+                        "normal": "g_normal",
+                        "ids": "g_ids",
+                        "motion": "g_motion",
+                        "depth": "g_depth",
+                    },
+                    "params": {},
+                }
+            )
+        elif kind == "npr_lighting":
+            lit_out = _node_res_name(node, "Lit Color")
+            mask_out = _node_res_name(node, "Shadow Mask")
+            add_res(lit_out, "Rgba16Float")
+            add_res(mask_out, "Rgba8Unorm")
+            passes.append(
+                {
+                    "id": pid,
+                    "kind": "npr_lighting",
+                    "enabled": True,
+                    "inputs": {"shadow_atlas": "shadow_atlas"},
+                    "outputs": {"lit_color": lit_out, "shadow_mask": mask_out},
+                    "params": node.to_params(),
+                }
+            )
+        elif kind == "edge_detect":
+            in_col = _resolve_input_res(node, "Color", "g_albedo")
+            out_col = _node_res_name(node, "Color")
+            out_edge = _node_res_name(node, "Edge Mask")
+            add_res(out_col, "Rgba16Float")
+            add_res(out_edge, "Rgba8Unorm")
+            passes.append(
+                {
+                    "id": pid,
+                    "kind": "edge_detect",
+                    "enabled": True,
+                    "inputs": {"color": in_col},
+                    "outputs": {"color": out_col, "edge_mask": out_edge},
+                    "params": node.to_params(),
+                }
+            )
+        elif kind == "stylize":
+            in_col = _resolve_input_res(node, "Color", "g_albedo")
+            in_mask = _resolve_input_res(node, "Shadow Mask", "g_albedo")
+            out_col = _node_res_name(node, "Color")
+            add_res(out_col, "Rgba16Float")
+            passes.append(
+                {
+                    "id": pid,
+                    "kind": "stylize",
+                    "enabled": True,
+                    "inputs": {"color": in_col, "shadow_mask": in_mask},
+                    "outputs": {"color": out_col},
+                    "params": node.to_params(),
+                }
+            )
+        elif kind == "forward_alpha":
+            in_col = _resolve_input_res(node, "Color", "g_albedo")
+            passes.append(
+                {
+                    "id": pid,
+                    "kind": "forward_alpha",
+                    "enabled": True,
+                    "inputs": {"color": in_col},
+                    "outputs": {"color": in_col},
+                    "params": {},
+                }
+            )
+        elif kind == "taa":
+            in_col = _resolve_input_res(node, "Color", "g_albedo")
+            out_col = _node_res_name(node, "Color")
+            add_res(out_col, "Rgba16Float")
+            passes.append(
+                {
+                    "id": pid,
+                    "kind": "taa",
+                    "enabled": bool(use_taa),
+                    "inputs": {"color": in_col, "motion": "g_motion"},
+                    "outputs": {"color": out_col},
+                    "params": node.to_params(),
+                }
+            )
+        elif kind == "custom_wgsl":
+            in_col = _resolve_input_res(node, "Color", "g_albedo")
+            out_col = _node_res_name(node, "Color")
+            add_res(out_col, "Rgba16Float")
+            passes.append(node.to_pass_dict(pid, in_col, out_col))
+
+    final_output = "g_albedo"
+    aovs: dict[str, str] = {
+        "NPR_Albedo": "g_albedo",
+        "NPR_Normal": "g_normal",
+        "NPR_Depth": "g_depth",
+    }
+    if out_node is not None:
+        comb_inp = out_node.inputs.get("Combined")
+        if comb_inp is not None and comb_inp.is_linked:
+            final_output = _node_res_name(comb_inp.links[0].from_node, comb_inp.links[0].from_socket.name)
+        for inp in out_node.inputs:
+            if inp.is_linked:
+                aovs[inp.name] = _node_res_name(inp.links[0].from_node, inp.links[0].from_socket.name)
+    aovs["Combined"] = final_output
+
+    return {
+        "name": node_tree.name,
+        "resources": resources,
+        "passes": passes,
+        "final_output": final_output,
+        "aovs": aovs,
+    }
+
+
+_BUILTIN_NODES = (
+    NPRTextureSocket,
+    NPRRenderGraphTree,
+    NPRShadowsNode,
+    NPRGBufferNode,
+    NPRLightingNode,
+    NPREdgeDetectNode,
+    NPRStylizeNode,
+    NPRForwardAlphaNode,
+    NPRTaaNode,
+    NPROutputNode,
+)
+
+_CATEGORY_ID = "NPR_GRAPH_CATEGORIES"
+_CATEGORIES_REGISTERED = False
+
+
+class NPRNodeCategory(NodeCategory):
+    @classmethod
+    def poll(cls, context):
+        return context.space_data.tree_type == "NPRRenderGraphTree"
+
+
+def refresh_node_categories(custom_node_classes: list[type]) -> None:
+    global _CATEGORIES_REGISTERED
+    if _CATEGORIES_REGISTERED:
+        try:
+            nodeitems_utils.unregister_node_categories(_CATEGORY_ID)
+        except Exception:
+            pass
+        _CATEGORIES_REGISTERED = False
+
+    core_items = [
+        NodeItem("NPRShadowsNode"),
+        NodeItem("NPRGBufferNode"),
+        NodeItem("NPRLightingNode"),
+        NodeItem("NPREdgeDetectNode"),
+        NodeItem("NPRStylizeNode"),
+        NodeItem("NPRForwardAlphaNode"),
+        NodeItem("NPRTaaNode"),
+        NodeItem("NPROutputNode"),
+    ]
+    cat_map: dict[str, list[NodeItem]] = {}
+    for cls in custom_node_classes:
+        cat = getattr(cls, "wgsl_category", "Custom WGSL")
+        cat_map.setdefault(cat, []).append(NodeItem(cls.bl_idname))
+
+    categories = [NPRNodeCategory("NPR_CORE", "NPR Passes", items=core_items)]
+    for idx, (cat_name, items) in enumerate(sorted(cat_map.items())):
+        categories.append(NPRNodeCategory(f"NPR_CUSTOM_{idx}", cat_name, items=items))
+
+    nodeitems_utils.register_node_categories(_CATEGORY_ID, categories)
+    _CATEGORIES_REGISTERED = True
+
+
+def register() -> None:
+    for cls in _BUILTIN_NODES:
+        bpy.utils.register_class(cls)
+    refresh_node_categories([])
+
+
+def unregister() -> None:
+    global _CATEGORIES_REGISTERED
+    if _CATEGORIES_REGISTERED:
+        try:
+            nodeitems_utils.unregister_node_categories(_CATEGORY_ID)
+        except Exception:
+            pass
+        _CATEGORIES_REGISTERED = False
+    for cls in reversed(_BUILTIN_NODES):
+        bpy.utils.unregister_class(cls)

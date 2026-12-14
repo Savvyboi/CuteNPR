@@ -1,0 +1,98 @@
+{
+  "name": "Painterly",
+  "resources": [
+    { "name": "lit_color", "format": "Rgba16Float" },
+    { "name": "shadow_mask", "format": "Rgba8Unorm" },
+    { "name": "painted", "format": "Rgba16Float" },
+    { "name": "outlined", "format": "Rgba16Float" },
+    { "name": "edges", "format": "Rgba8Unorm" },
+    { "name": "final", "format": "Rgba16Float" }
+  ],
+  "passes": [
+    {
+      "id": "shadows",
+      "kind": "shadows",
+      "inputs": {},
+      "outputs": { "shadow_atlas": "shadow_atlas" },
+      "params": {}
+    },
+    {
+      "id": "gbuffer",
+      "kind": "gbuffer",
+      "inputs": {},
+      "outputs": {
+        "albedo": "g_albedo",
+        "normal": "g_normal",
+        "ids": "g_ids",
+        "motion": "g_motion",
+        "depth": "g_depth"
+      },
+      "params": {}
+    },
+    {
+      "id": "lighting",
+      "kind": "npr_lighting",
+      "inputs": { "shadow_atlas": "shadow_atlas" },
+      "outputs": { "lit_color": "lit_color", "shadow_mask": "shadow_mask" },
+      "params": {
+        "light_group": "",
+        "cel_bands": 4.0,
+        "cel_smoothness": 0.22,
+        "ambient_color": [0.36, 0.30, 0.28, 0.85],
+        "cast_shadow_tint": [0.72, 0.64, 0.78, 1.0],
+        "rim_boost": 0.9,
+        "specular_boost": 0.65,
+        "cast_shadow_strength": 0.7
+      }
+    },
+    {
+      "id": "kuwahara",
+      "kind": "stylize",
+      "inputs": { "color": "lit_color", "shadow_mask": "shadow_mask" },
+      "outputs": { "color": "painted" },
+      "params": {
+        "mode": "kuwahara",
+        "radius": 4.0,
+        "strength": 0.95,
+        "scale": 8.0,
+        "paper_tint": [1.02, 0.97, 0.90, 1.0]
+      }
+    },
+    {
+      "id": "edges",
+      "kind": "edge_detect",
+      "inputs": { "color": "painted" },
+      "outputs": { "color": "outlined", "edge_mask": "edges" },
+      "params": {
+        "line_thickness": 0.9,
+        "depth_threshold": 0.22,
+        "normal_threshold": 0.9,
+        "id_weight": 0.55,
+        "outline_color": [0.22, 0.14, 0.12, 0.48]
+      }
+    },
+    {
+      "id": "alpha",
+      "kind": "forward_alpha",
+      "inputs": { "color": "outlined" },
+      "outputs": { "color": "outlined" },
+      "params": {}
+    },
+    {
+      "id": "taa",
+      "kind": "taa",
+      "inputs": { "color": "outlined", "motion": "g_motion" },
+      "outputs": { "color": "final" },
+      "params": { "blend_factor": 0.85 }
+    }
+  ],
+  "final_output": "final",
+  "aovs": {
+    "Combined": "final",
+    "NPR_Albedo": "g_albedo",
+    "NPR_Normal": "g_normal",
+    "NPR_Depth": "g_depth",
+    "NPR_Edges": "edges",
+    "NPR_ShadowMask": "shadow_mask"
+  }
+}

@@ -1,0 +1,179 @@
+// Uses structs and helpers prepended from common.wgsl
+
+struct LightingParams {
+    light_count: u32,
+    light_group_hash: u32,
+    cel_bands_override: f32,
+    cel_smoothness_override: f32,
+    ambient_color: vec4<f32>,
+    cast_shadow_tint: vec4<f32>,
+    rim_boost: f32,
+    specular_boost: f32,
+    cast_shadow_strength: f32,
+    _pad: f32,
+};
+
+@group(0) @binding(0) var<uniform> cam: CameraUniform;
+@group(0) @binding(1) var<storage, read> materials: array<MaterialGpu>;
+@group(0) @binding(2) var<storage, read> lights: array<LightGpu>;
+@group(0) @binding(3) var<uniform> params: LightingParams;
+@group(0) @binding(4) var g_albedo: texture_2d<f32>;
+@group(0) @binding(5) var g_normal: texture_2d<f32>;
+@group(0) @binding(6) var g_ids: texture_2d<u32>;
+@group(0) @binding(7) var g_depth: texture_depth_2d;
+@group(0) @binding(8) var shadow_atlas: texture_depth_2d;
+@group(0) @binding(9) var shadow_cmp_sampler: sampler_comparison;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let x = f32((vid << 1u) & 2u);
+    let y = f32(vid & 2u);
+    var out: VsOut;
+    out.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+
+struct LightOut {
+    @location(0) lit_color: vec4<f32>,
+    @location(1) shadow_mask: vec4<f32>,
+};
+
+fn sample_shadow_tile(world_pos: vec3<f32>, light: LightGpu) -> f32 {
+    let tile_idx = i32(light.extra.z);
+    if tile_idx < 0 || light.extra.y < 0.5 {
+        return 1.0;
+    }
+    let clip = light.light_view_proj * vec4<f32>(world_pos, 1.0);
+    if clip.w <= 1e-5 {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    if abs(ndc.x) > 0.99 || abs(ndc.y) > 0.99 || ndc.z < 0.0 || ndc.z > 1.0 {
+        return 1.0;
+    }
+    let tile_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let col = f32(tile_idx % 2);
+    let row = f32(tile_idx / 2);
+    let atlas_uv = (vec2<f32>(col, row) + tile_uv) * 0.5;
+    let texel = 1.0 / 2048.0;
+    let ref_d = ndc.z - 0.0025;
+
+    var sum = 0.0;
+    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+            let off = vec2<f32>(f32(dx), f32(dy)) * texel;
+            sum = sum + textureSampleCompareLevel(shadow_atlas, shadow_cmp_sampler, atlas_uv + off, ref_d);
+        }
+    }
+    return sum / 9.0;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> LightOut {
+    let dims = textureDimensions(g_albedo);
+    let coord = clamp(vec2<i32>(in.uv * vec2<f32>(dims)), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+    let rev_z = textureLoad(g_depth, coord, 0);
+
+    var out: LightOut;
+    if rev_z <= 0.00001 {
+        // Stylized sky gradient background
+        let sky = mix(vec3<f32>(0.16, 0.19, 0.26), vec3<f32>(0.36, 0.45, 0.62), clamp(1.0 - in.uv.y, 0.0, 1.0));
+        out.lit_color = vec4<f32>(sky, 0.0);
+        out.shadow_mask = vec4<f32>(1.0, 1.0, 1.0, 0.0);
+        return out;
+    }
+
+    let albedo = textureLoad(g_albedo, coord, 0).rgb;
+    let normal_curv = textureLoad(g_normal, coord, 0);
+    let view_n = normalize(normal_curv.xyz);
+    let ids = textureLoad(g_ids, coord, 0);
+
+    // Reconstruct world position from view position
+    let view_pos = reconstruct_view_pos(in.uv, rev_z, cam.inv_proj);
+    let inv_view = transpose(mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz));
+    let cam_world_pos = cam.camera_pos.xyz;
+    let world_n = normalize(inv_view * view_n);
+    let view_dir = normalize(-view_pos);
+    let world_pos = cam_world_pos + inv_view * view_pos;
+
+    let mat_idx = min(ids.y, arrayLength(&materials) - 1u);
+    let mat = materials[mat_idx];
+    let bands = select(mat.flags.x, params.cel_bands_override, params.cel_bands_override > 0.5);
+    let smooth_w = select(mat.flags.y, params.cel_smoothness_override, params.cel_smoothness_override >= 0.0);
+
+    var self_accum = 0.0;
+    var cast_accum = 1.0;
+    var light_accum = vec3<f32>(0.0);
+    var spec_accum = vec3<f32>(0.0);
+
+    let count = min(params.light_count, arrayLength(&lights));
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let l = lights[i];
+        let ghash = u32(l.extra.w);
+        if params.light_group_hash != 0u && ghash != params.light_group_hash {
+            continue;
+        }
+
+        let kind = u32(l.position_kind.w + 0.5);
+        var l_dir_world = -normalize(l.direction_intensity.xyz);
+        var atten = 1.0;
+
+        if kind == 1u || kind == 2u {
+            let to_light = l.position_kind.xyz - world_pos;
+            let dist = max(length(to_light), 1e-4);
+            l_dir_world = to_light / dist;
+            atten = 1.0 / (1.0 + 0.09 * dist + 0.032 * dist * dist);
+            if kind == 2u {
+                let spot_fwd = normalize(l.direction_intensity.xyz);
+                let cos_a = dot(-l_dir_world, spot_fwd);
+                let half_angle = l.color_spot_size.w * 0.5;
+                let outer_cos = cos(half_angle);
+                let inner_cos = cos(half_angle * (1.0 - clamp(l.extra.x, 0.01, 0.99)));
+                atten = atten * smoothstep(outer_cos, inner_cos, cos_a);
+            }
+        }
+
+        let energy_scale = select(min(l.direction_intensity.w * 0.35, 3.0), min(l.direction_intensity.w * 0.02, 2.5), kind == 1u || kind == 2u);
+        let ndotl = dot(world_n, l_dir_world);
+        let self_band = cel_ramp(ndotl, bands, smooth_w);
+        let cast_vis = mix(1.0, sample_shadow_tile(world_pos, l), params.cast_shadow_strength);
+        let combined_vis = min(self_band, cast_vis);
+
+        self_accum = max(self_accum, self_band);
+        cast_accum = min(cast_accum, cast_vis);
+
+        let lit_col = l.color_spot_size.rgb * energy_scale * atten;
+        let shaded_col = mix(mat.shadow_tint.rgb * params.cast_shadow_tint.rgb, vec3<f32>(1.0), combined_vis);
+        light_accum = light_accum + lit_col * shaded_col;
+
+        // Stylized specular
+        let l_dir_view = normalize((cam.view * vec4<f32>(l_dir_world, 0.0)).xyz);
+        let h_view = normalize(l_dir_view + view_dir);
+        let ndoth = max(dot(view_n, h_view), 0.0);
+        let spec_step = smoothstep(
+            mat.npr_params.z - 0.02,
+            mat.npr_params.z + 0.02,
+            pow(ndoth, mix(64.0, 8.0, mat.surface_params.x))
+        );
+        spec_accum = spec_accum + lit_col * spec_step * mat.npr_params.w * params.specular_boost * cast_vis;
+    }
+
+    // Rim light
+    let fresnel = 1.0 - max(dot(view_n, view_dir), 0.0);
+    let rim = smoothstep(mat.npr_params.x - 0.04, mat.npr_params.x + 0.04, fresnel)
+        * mat.npr_params.y * params.rim_boost;
+
+    let emission = mat.emission_color_strength.rgb * mat.emission_color_strength.w;
+    let ambient = params.ambient_color.rgb * params.ambient_color.w;
+    let final_rgb = albedo * (ambient + light_accum) + spec_accum + mat.rim_color.rgb * rim + emission;
+
+    out.lit_color = vec4<f32>(final_rgb, 1.0);
+    out.shadow_mask = vec4<f32>(self_accum, cast_accum, min(self_accum, cast_accum), 1.0);
+    return out;
+}

@@ -1,0 +1,19 @@
+# Rust build artifacts
+engine/target/
+**/*.rs.bk
+
+# Python
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Blender & tests
+*.blend1
+*.blend2
+tests/out/
+dist/
+
+# Compiled binaries in addon/bin (populated by CI or local build)
+addon/bin/*.exe
+addon/bin/npr-engine
+!addon/bin/.gitkeep

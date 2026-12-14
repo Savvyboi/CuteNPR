@@ -1,0 +1,11 @@
+schema_version = "1.0.0"
+id = "npr_render_engine"
+version = "0.1.0"
+name = "NPR Render Engine"
+tagline = "Decoupled Rust/wgpu NPR renderer with Render Graph & WGSL"
+maintainer = "NPR Render Engine Contributors"
+type = "add-on"
+blender_version_min = "5.0.0"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["Render"]
+permissions = { files = "Read WGSL shaders and presets, write local IPC socket" }
