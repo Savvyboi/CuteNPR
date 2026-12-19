@@ -1,5 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use serde_json::Value;
+use wgpu::util::DeviceExt;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -13,7 +14,6 @@ struct TaaParamsUniform {
 pub struct TaaPass {
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
-    uniform_buf: wgpu::Buffer,
     linear_sampler: wgpu::Sampler,
     history_tex: [Option<wgpu::Texture>; 2],
     history_view: [Option<wgpu::TextureView>; 2],
@@ -115,13 +115,6 @@ impl TaaPass {
             cache: None,
         });
 
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("taa_uniform"),
-            size: std::mem::size_of::<TaaParamsUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("taa_linear_sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -134,7 +127,6 @@ impl TaaPass {
         Ok(Self {
             pipeline,
             bgl,
-            uniform_buf,
             linear_sampler,
             history_tex: [None, None],
             history_view: [None, None],
@@ -199,7 +191,7 @@ impl TaaPass {
     pub fn execute(
         &mut self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         width: u32,
         height: u32,
@@ -222,7 +214,11 @@ impl TaaPass {
             _pad0: 0.0,
             _pad1: 0.0,
         };
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("taa_uniform"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
 
         let read_idx = self.ping_pong;
         let write_idx = 1 - self.ping_pong;
@@ -234,7 +230,7 @@ impl TaaPass {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
+                    resource: uniform_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,

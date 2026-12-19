@@ -108,7 +108,8 @@
                 "specular_intensity": { "type": "number" },
                 "cel_bands": { "type": "integer", "minimum": 1 },
                 "cel_smoothness": { "type": "number" },
-                "outline_color": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+                "outline_color": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                "use_override": { "type": "boolean" }
               }
             },
             "custom_wgsl_path": { "type": ["string", "null"] }

@@ -82,10 +82,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rgb = mix(rgb, k_col, params.strength) * params.paper_tint.rgb + grain;
     } else if params.mode == 2u && rev_z > 0.00001 {
         let view_pos = reconstruct_view_pos(in.uv, rev_z, cam.inv_proj);
-        let view_n = normalize(textureLoad(g_normal, coord, 0).xyz);
+        let view_n = safe_normalize(textureLoad(g_normal, coord, 0).xyz, vec3<f32>(0.0, 0.0, 1.0));
         let inv_view = transpose(mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz));
         let world_pos = cam.camera_pos.xyz + inv_view * view_pos;
-        let world_n = normalize(inv_view * view_n);
+        let world_n = safe_normalize(inv_view * view_n, vec3<f32>(0.0, 0.0, 1.0));
         let sh = textureLoad(shadow_mask, coord, 0).z;
         let lum = clamp(dot(rgb, vec3<f32>(0.299, 0.587, 0.114)) * mix(0.55, 1.05, sh), 0.0, 1.0);
         let hatch = screen_compensated_hatch(world_pos, world_n, max(-view_pos.z, 0.5), lum, params.scale);

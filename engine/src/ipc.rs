@@ -21,18 +21,13 @@ impl PixelFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AlphaMode {
+    #[default]
     Opaque,
     Clip,
     Blend,
-}
-
-impl Default for AlphaMode {
-    fn default() -> Self {
-        Self::Opaque
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +41,8 @@ pub struct RampParams {
     pub cel_bands: u32,
     pub cel_smoothness: f32,
     pub outline_color: [f32; 4],
+    #[serde(default)]
+    pub use_override: bool,
 }
 
 impl Default for RampParams {
@@ -60,6 +57,7 @@ impl Default for RampParams {
             cel_bands: 2,
             cel_smoothness: 0.04,
             outline_color: [0.06, 0.05, 0.08, 1.0],
+            use_override: false,
         }
     }
 }
@@ -243,6 +241,12 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<ClientMessage>> 
 pub fn write_frame<W: Write>(writer: &mut W, msg: &ServerMessage) -> io::Result<()> {
     let payload = rmp_serde::to_vec_named(msg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("MessagePack encode error: {e}")))?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Response frame too large: {} > {}", payload.len(), MAX_FRAME_BYTES),
+        ));
+    }
     let len = payload.len() as u32;
     writer.write_all(&len.to_le_bytes())?;
     writer.write_all(&payload)?;
@@ -286,7 +290,16 @@ impl SharedPixelBuffer {
                 .map_err(|e| format!("Failed to open POSIX shared memory '{os_name}': {e}"))?
         };
 
-        let required = Self::slot_stride(width, height, pixel_format, max_aovs) * 2;
+        let width = width.max(1);
+        let height = height.max(1);
+        let max_aovs = max_aovs.max(1);
+        let required = Self::slot_stride_checked(width, height, pixel_format, max_aovs)
+            .and_then(|s| s.checked_mul(2))
+            .ok_or_else(|| {
+                format!(
+                    "Shared memory size overflow for {width}x{height} ({pixel_format:?}, max_aovs={max_aovs})"
+                )
+            })?;
         if shmem.len() < required {
             return Err(format!(
                 "Shared memory too small: got {} bytes, need at least {} bytes",
@@ -304,12 +317,28 @@ impl SharedPixelBuffer {
         })
     }
 
+    pub fn image_byte_size_checked(width: u32, height: u32, pixel_format: PixelFormat) -> Option<usize> {
+        (width.max(1) as usize)
+            .checked_mul(height.max(1) as usize)?
+            .checked_mul(pixel_format.bytes_per_pixel())
+    }
+
     pub fn image_byte_size(width: u32, height: u32, pixel_format: PixelFormat) -> usize {
-        (width as usize) * (height as usize) * pixel_format.bytes_per_pixel()
+        Self::image_byte_size_checked(width, height, pixel_format).unwrap_or(0)
+    }
+
+    pub fn slot_stride_checked(
+        width: u32,
+        height: u32,
+        pixel_format: PixelFormat,
+        max_aovs: u32,
+    ) -> Option<usize> {
+        Self::image_byte_size_checked(width, height, pixel_format)?
+            .checked_mul(max_aovs.max(1) as usize)
     }
 
     pub fn slot_stride(width: u32, height: u32, pixel_format: PixelFormat, max_aovs: u32) -> usize {
-        Self::image_byte_size(width, height, pixel_format) * (max_aovs.max(1) as usize)
+        Self::slot_stride_checked(width, height, pixel_format, max_aovs).unwrap_or(0)
     }
 
     pub fn slot_base_offset(&self, slot: u32) -> usize {

@@ -21,16 +21,23 @@ class CuteNPRTextureSocket(bpy.types.NodeSocket):
         return (0.32, 0.72, 0.96, 1.0)
 
 
+def _tag_view3d_redraw(self=None, context=None) -> None:
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return
+    for window in wm.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
 class CuteNPRRenderGraphTree(bpy.types.NodeTree):
     bl_idname = "CuteNPRRenderGraphTree"
     bl_label = "CuteNPR Render Graph"
     bl_icon = "NODETREE"
 
     def update(self):
-        for window in bpy.context.window_manager.windows:
-            for area in window.screen.areas:
-                if area.type == "VIEW_3D":
-                    area.tag_redraw()
+        _tag_view3d_redraw()
 
 
 class _CuteNPRBaseNode(bpy.types.Node):
@@ -65,13 +72,21 @@ class CuteNPRLightingNode(_CuteNPRBaseNode):
     bl_label = "CuteNPR Lighting"
     npr_pass_kind = "npr_lighting"
 
-    light_group: bpy.props.StringProperty(name="Light Group", default="")
-    cel_bands: bpy.props.FloatProperty(name="Cel Bands", default=2.0, min=1.0, max=8.0)
-    cel_smoothness: bpy.props.FloatProperty(name="Smoothness", default=0.03, min=0.0, max=0.5)
-    rim_boost: bpy.props.FloatProperty(name="Rim Boost", default=1.1, min=0.0, max=4.0)
-    specular_boost: bpy.props.FloatProperty(name="Specular Boost", default=1.0, min=0.0, max=4.0)
+    light_group: bpy.props.StringProperty(name="Light Group", default="", update=_tag_view3d_redraw)
+    cel_bands: bpy.props.FloatProperty(
+        name="Cel Bands", default=2.0, min=1.0, max=8.0, update=_tag_view3d_redraw
+    )
+    cel_smoothness: bpy.props.FloatProperty(
+        name="Smoothness", default=0.03, min=0.0, max=0.5, update=_tag_view3d_redraw
+    )
+    rim_boost: bpy.props.FloatProperty(
+        name="Rim Boost", default=1.1, min=0.0, max=4.0, update=_tag_view3d_redraw
+    )
+    specular_boost: bpy.props.FloatProperty(
+        name="Specular Boost", default=1.0, min=0.0, max=4.0, update=_tag_view3d_redraw
+    )
     cast_shadow_strength: bpy.props.FloatProperty(
-        name="Cast Shadow", default=0.85, min=0.0, max=1.0
+        name="Cast Shadow", default=0.85, min=0.0, max=1.0, update=_tag_view3d_redraw
     )
 
     def init(self, context):
@@ -105,10 +120,18 @@ class CuteNPREdgeDetectNode(_CuteNPRBaseNode):
     bl_label = "Edge Detect"
     npr_pass_kind = "edge_detect"
 
-    line_thickness: bpy.props.FloatProperty(name="Thickness", default=1.1, min=0.5, max=5.0)
-    depth_threshold: bpy.props.FloatProperty(name="Depth Threshold", default=0.16, min=0.01, max=2.0)
-    normal_threshold: bpy.props.FloatProperty(name="Normal Threshold", default=0.70, min=0.05, max=2.0)
-    id_weight: bpy.props.FloatProperty(name="ID Weight", default=0.90, min=0.0, max=2.0)
+    line_thickness: bpy.props.FloatProperty(
+        name="Thickness", default=1.1, min=0.5, max=5.0, update=_tag_view3d_redraw
+    )
+    depth_threshold: bpy.props.FloatProperty(
+        name="Depth Threshold", default=0.16, min=0.01, max=2.0, update=_tag_view3d_redraw
+    )
+    normal_threshold: bpy.props.FloatProperty(
+        name="Normal Threshold", default=0.70, min=0.05, max=2.0, update=_tag_view3d_redraw
+    )
+    id_weight: bpy.props.FloatProperty(
+        name="ID Weight", default=0.90, min=0.0, max=2.0, update=_tag_view3d_redraw
+    )
     outline_color: bpy.props.FloatVectorProperty(
         name="Outline Color",
         subtype="COLOR",
@@ -116,6 +139,7 @@ class CuteNPREdgeDetectNode(_CuteNPRBaseNode):
         min=0.0,
         max=1.0,
         default=(0.06, 0.04, 0.09, 0.92),
+        update=_tag_view3d_redraw,
     )
 
     def init(self, context):
@@ -154,12 +178,25 @@ class CuteNPRStylizeNode(_CuteNPRBaseNode):
             ("halftone", "Halftone", "Screen-space halftone dots"),
         ],
         default="kuwahara",
+        update=_tag_view3d_redraw,
     )
-    radius: bpy.props.FloatProperty(name="Radius", default=3.0, min=1.0, max=5.0)
-    strength: bpy.props.FloatProperty(name="Strength", default=0.9, min=0.0, max=1.0)
-    scale: bpy.props.FloatProperty(name="Scale", default=10.0, min=1.0, max=64.0)
+    radius: bpy.props.FloatProperty(
+        name="Radius", default=3.0, min=1.0, max=5.0, update=_tag_view3d_redraw
+    )
+    strength: bpy.props.FloatProperty(
+        name="Strength", default=0.9, min=0.0, max=1.0, update=_tag_view3d_redraw
+    )
+    scale: bpy.props.FloatProperty(
+        name="Scale", default=10.0, min=1.0, max=64.0, update=_tag_view3d_redraw
+    )
     paper_tint: bpy.props.FloatVectorProperty(
-        name="Paper Tint", subtype="COLOR", size=4, min=0.0, max=2.0, default=(1.0, 0.98, 0.94, 1.0)
+        name="Paper Tint",
+        subtype="COLOR",
+        size=4,
+        min=0.0,
+        max=2.0,
+        default=(1.0, 0.98, 0.94, 1.0),
+        update=_tag_view3d_redraw,
     )
 
     def init(self, context):
@@ -199,7 +236,9 @@ class CuteNPRTaaNode(_CuteNPRBaseNode):
     bl_label = "Temporal AA"
     npr_pass_kind = "taa"
 
-    blend_factor: bpy.props.FloatProperty(name="History Blend", default=0.82, min=0.0, max=0.98)
+    blend_factor: bpy.props.FloatProperty(
+        name="History Blend", default=0.82, min=0.0, max=0.98, update=_tag_view3d_redraw
+    )
 
     def init(self, context):
         self.inputs.new("CuteNPRTextureSocket", "Color")
@@ -227,8 +266,11 @@ class CuteNPROutputNode(_CuteNPRBaseNode):
             self.inputs.new("CuteNPRTextureSocket", aov_name)
 
 
-def _node_res_name(node, socket_name: str) -> str:
-    safe_id = re.sub(r"[^A-Za-z0-9_]", "_", node.name)
+def _node_res_name(node, socket_name: str, node_to_pid: dict[int, str] | None = None) -> str:
+    if node_to_pid is not None and node.as_pointer() in node_to_pid:
+        safe_id = node_to_pid[node.as_pointer()]
+    else:
+        safe_id = re.sub(r"[^A-Za-z0-9_]", "_", node.name)
     safe_sock = re.sub(r"[^A-Za-z0-9_]", "_", socket_name)
     if node.bl_idname == "CuteNPRShadowsNode":
         return "shadow_atlas"
@@ -242,12 +284,23 @@ def _node_res_name(node, socket_name: str) -> str:
     return f"res_{safe_id}_{safe_sock}"
 
 
-def _resolve_input_res(node, socket_name: str, default: str) -> str:
+def _resolve_input_res(
+    node, socket_name: str, default: str, node_to_pid: dict[int, str] | None = None
+) -> str:
     inp = node.inputs.get(socket_name)
     if inp is not None and inp.is_linked:
         link = inp.links[0]
-        return _node_res_name(link.from_node, link.from_socket.name)
+        return _node_res_name(link.from_node, link.from_socket.name, node_to_pid)
     return default
+
+
+def _resolve_bypass(name: str, bypass_map: dict[str, str]) -> str:
+    seen: set[str] = set()
+    cur = name
+    while cur in bypass_map and cur not in seen:
+        seen.add(cur)
+        cur = bypass_map[cur]
+    return cur
 
 
 def serialize_graph(node_tree: CuteNPRRenderGraphTree | None, use_taa: bool = True) -> dict[str, Any]:
@@ -258,6 +311,7 @@ def serialize_graph(node_tree: CuteNPRRenderGraphTree | None, use_taa: bool = Tr
     passes: list[dict[str, Any]] = []
     resources: list[dict[str, str]] = []
     seen_res: set[str] = set()
+    bypass_map: dict[str, str] = {}
 
     def add_res(name: str, fmt: str = "Rgba16Float"):
         if name not in seen_res and name not in {
@@ -270,6 +324,17 @@ def serialize_graph(node_tree: CuteNPRRenderGraphTree | None, use_taa: bool = Tr
         }:
             seen_res.add(name)
             resources.append({"name": name, "format": fmt})
+
+    used_pids: set[str] = set()
+    node_to_pid: dict[int, str] = {}
+    for idx, node in enumerate(node_tree.nodes):
+        kind = getattr(node, "npr_pass_kind", None)
+        if kind is None or kind == "output":
+            continue
+        base_pid = re.sub(r"[^A-Za-z0-9_]", "_", node.name) or f"pass_{idx}"
+        pid = base_pid if base_pid not in used_pids else f"{base_pid}_{idx}"
+        used_pids.add(pid)
+        node_to_pid[node.as_pointer()] = pid
 
     has_shadows = any(n.bl_idname == "CuteNPRShadowsNode" for n in node_tree.nodes)
     has_gbuffer = any(n.bl_idname == "CuteNPRGBufferNode" for n in node_tree.nodes)
@@ -311,7 +376,7 @@ def serialize_graph(node_tree: CuteNPRRenderGraphTree | None, use_taa: bool = Tr
         if kind == "output":
             out_node = node
             continue
-        pid = re.sub(r"[^A-Za-z0-9_]", "_", node.name) or f"pass_{idx}"
+        pid = node_to_pid[node.as_pointer()]
 
         if kind == "shadows":
             passes.append(
@@ -342,8 +407,8 @@ def serialize_graph(node_tree: CuteNPRRenderGraphTree | None, use_taa: bool = Tr
                 }
             )
         elif kind == "npr_lighting":
-            lit_out = _node_res_name(node, "Lit Color")
-            mask_out = _node_res_name(node, "Shadow Mask")
+            lit_out = _node_res_name(node, "Lit Color", node_to_pid)
+            mask_out = _node_res_name(node, "Shadow Mask", node_to_pid)
             add_res(lit_out, "Rgba16Float")
             add_res(mask_out, "Rgba8Unorm")
             passes.append(
@@ -357,9 +422,9 @@ def serialize_graph(node_tree: CuteNPRRenderGraphTree | None, use_taa: bool = Tr
                 }
             )
         elif kind == "edge_detect":
-            in_col = _resolve_input_res(node, "Color", "g_albedo")
-            out_col = _node_res_name(node, "Color")
-            out_edge = _node_res_name(node, "Edge Mask")
+            in_col = _resolve_input_res(node, "Color", "g_albedo", node_to_pid)
+            out_col = _node_res_name(node, "Color", node_to_pid)
+            out_edge = _node_res_name(node, "Edge Mask", node_to_pid)
             add_res(out_col, "Rgba16Float")
             add_res(out_edge, "Rgba8Unorm")
             passes.append(
@@ -373,9 +438,9 @@ def serialize_graph(node_tree: CuteNPRRenderGraphTree | None, use_taa: bool = Tr
                 }
             )
         elif kind == "stylize":
-            in_col = _resolve_input_res(node, "Color", "g_albedo")
-            in_mask = _resolve_input_res(node, "Shadow Mask", "g_albedo")
-            out_col = _node_res_name(node, "Color")
+            in_col = _resolve_input_res(node, "Color", "g_albedo", node_to_pid)
+            in_mask = _resolve_input_res(node, "Shadow Mask", "g_albedo", node_to_pid)
+            out_col = _node_res_name(node, "Color", node_to_pid)
             add_res(out_col, "Rgba16Float")
             passes.append(
                 {
@@ -388,21 +453,25 @@ def serialize_graph(node_tree: CuteNPRRenderGraphTree | None, use_taa: bool = Tr
                 }
             )
         elif kind == "forward_alpha":
-            in_col = _resolve_input_res(node, "Color", "g_albedo")
+            in_col = _resolve_input_res(node, "Color", "g_albedo", node_to_pid)
+            out_col = _node_res_name(node, "Color", node_to_pid)
+            add_res(out_col, "Rgba16Float")
             passes.append(
                 {
                     "id": pid,
                     "kind": "forward_alpha",
                     "enabled": True,
                     "inputs": {"color": in_col},
-                    "outputs": {"color": in_col},
+                    "outputs": {"color": out_col},
                     "params": {},
                 }
             )
         elif kind == "taa":
-            in_col = _resolve_input_res(node, "Color", "g_albedo")
-            out_col = _node_res_name(node, "Color")
+            in_col = _resolve_input_res(node, "Color", "g_albedo", node_to_pid)
+            out_col = _node_res_name(node, "Color", node_to_pid)
             add_res(out_col, "Rgba16Float")
+            if not use_taa:
+                bypass_map[out_col] = in_col
             passes.append(
                 {
                     "id": pid,
@@ -414,8 +483,8 @@ def serialize_graph(node_tree: CuteNPRRenderGraphTree | None, use_taa: bool = Tr
                 }
             )
         elif kind == "custom_wgsl":
-            in_col = _resolve_input_res(node, "Color", "g_albedo")
-            out_col = _node_res_name(node, "Color")
+            in_col = _resolve_input_res(node, "Color", "g_albedo", node_to_pid)
+            out_col = _node_res_name(node, "Color", node_to_pid)
             add_res(out_col, "Rgba16Float")
             passes.append(node.to_pass_dict(pid, in_col, out_col))
 
@@ -428,11 +497,24 @@ def serialize_graph(node_tree: CuteNPRRenderGraphTree | None, use_taa: bool = Tr
     if out_node is not None:
         comb_inp = out_node.inputs.get("Combined")
         if comb_inp is not None and comb_inp.is_linked:
-            final_output = _node_res_name(comb_inp.links[0].from_node, comb_inp.links[0].from_socket.name)
+            final_output = _node_res_name(
+                comb_inp.links[0].from_node, comb_inp.links[0].from_socket.name, node_to_pid
+            )
         for inp in out_node.inputs:
             if inp.is_linked:
-                aovs[inp.name] = _node_res_name(inp.links[0].from_node, inp.links[0].from_socket.name)
+                aovs[inp.name] = _node_res_name(
+                    inp.links[0].from_node, inp.links[0].from_socket.name, node_to_pid
+                )
     aovs["Combined"] = final_output
+
+    if bypass_map:
+        for p in passes:
+            if p.get("enabled"):
+                p["inputs"] = {
+                    k: _resolve_bypass(v, bypass_map) for k, v in p.get("inputs", {}).items()
+                }
+        final_output = _resolve_bypass(final_output, bypass_map)
+        aovs = {k: _resolve_bypass(v, bypass_map) for k, v in aovs.items()}
 
     return {
         "name": node_tree.name,
@@ -463,7 +545,10 @@ _CATEGORIES_REGISTERED = False
 class CuteNPRNodeCategory(NodeCategory):
     @classmethod
     def poll(cls, context):
-        return context.space_data.tree_type == "CuteNPRRenderGraphTree"
+        return (
+            getattr(getattr(context, "space_data", None), "tree_type", None)
+            == "CuteNPRRenderGraphTree"
+        )
 
 
 def refresh_node_categories(custom_node_classes: list[type]) -> None:

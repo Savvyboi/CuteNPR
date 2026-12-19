@@ -2,7 +2,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
-use crate::ipc::{AlphaMode, LightKind};
+use crate::ipc::{AlphaMode, LightData, LightKind};
 use crate::scene::{hash_light_group, light_kind_to_f32, LightGpu, MeshVertex, SceneState};
 
 pub const SHADOW_ATLAS_SIZE: u32 = 2048;
@@ -136,6 +136,34 @@ impl ShadowsPass {
         })
     }
 
+    pub fn build_unshadowed_lights(lights: &[LightData]) -> Vec<LightGpu> {
+        lights
+            .iter()
+            .map(|l| LightGpu {
+                position_kind: [
+                    l.position[0],
+                    l.position[1],
+                    l.position[2],
+                    light_kind_to_f32(l.kind),
+                ],
+                direction_intensity: [
+                    l.direction[0],
+                    l.direction[1],
+                    l.direction[2],
+                    l.intensity,
+                ],
+                color_spot_size: [l.color[0], l.color[1], l.color[2], l.spot_size],
+                extra: [
+                    l.spot_blend,
+                    0.0,
+                    -1.0,
+                    hash_light_group(&l.light_group) as f32,
+                ],
+                light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            })
+            .collect()
+    }
+
     pub fn prepare_and_execute(
         &self,
         device: &wgpu::Device,
@@ -182,7 +210,8 @@ impl ShadowsPass {
                         let up = if dir.z.abs() > 0.98 { Vec3::Y } else { Vec3::Z };
                         let view = Mat4::look_at_rh(pos, pos + dir, up);
                         let fov = l.spot_size.clamp(0.15, std::f32::consts::PI - 0.1);
-                        let proj = Mat4::perspective_rh(fov, 1.0, 0.1, (radius * 4.0).max(20.0));
+                        let spot_far = (pos.distance(center) + radius * 2.0).max(20.0);
+                        let proj = Mat4::perspective_rh(fov, 1.0, 0.1, spot_far);
                         lvp = proj * view;
                         tile_idx = next_tile as f32;
                         shadow_views.push((next_tile, lvp));
@@ -308,6 +337,9 @@ impl ShadowsPass {
             );
             rpass.set_scissor_rect(tx, ty, SHADOW_TILE_SIZE, SHADOW_TILE_SIZE);
             for (idx, mesh_id) in draw_meshes.iter().enumerate() {
+                if idx >= 65536 {
+                    break;
+                }
                 let mesh = &scene.meshes[mesh_id];
                 let packed = ((*tile_idx as u32) << 16) | (idx as u32);
                 rpass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));

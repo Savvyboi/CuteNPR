@@ -34,17 +34,76 @@ class WgslNodeSpec:
     params: list[WgslParamSpec] = field(default_factory=list)
 
 
+_TYPE_ALIASES = {
+    "f32": "float",
+    "i32": "int",
+}
+
+_RESERVED_NODE_PROPS = frozenset(
+    {
+        "bl_description",
+        "bl_height_default",
+        "bl_height_max",
+        "bl_height_min",
+        "bl_icon",
+        "bl_idname",
+        "bl_label",
+        "bl_static_type",
+        "bl_width_default",
+        "bl_width_max",
+        "bl_width_min",
+        "color",
+        "color_tag",
+        "dimensions",
+        "height",
+        "hide",
+        "inputs",
+        "internal_links",
+        "label",
+        "location",
+        "location_absolute",
+        "mute",
+        "name",
+        "outputs",
+        "parent",
+        "rna_type",
+        "select",
+        "show_options",
+        "show_preview",
+        "show_texture",
+        "type",
+        "use_custom_color",
+        "warning_propagation",
+        "width",
+    }
+)
+
+
 def _parse_default(raw: str, ptype: str) -> Any:
     raw = raw.strip()
     if ptype == "bool":
         return raw.lower() in {"true", "1", "yes"}
     if ptype == "int":
-        return int(float(raw))
+        try:
+            return int(float(raw))
+        except ValueError:
+            return 0
     if ptype == "float":
-        return float(raw)
+        try:
+            return float(raw)
+        except ValueError:
+            return 0.0
     if ptype in {"vec2", "vec3", "vec4", "color"}:
         inner = raw.strip("()")
-        parts = [float(x.strip()) for x in inner.split(",") if x.strip()]
+        parts: list[float] = []
+        for x in inner.split(","):
+            xs = x.strip()
+            if not xs:
+                continue
+            try:
+                parts.append(float(xs))
+            except ValueError:
+                parts.append(0.0)
         size = 2 if ptype == "vec2" else (3 if ptype == "vec3" else 4)
         while len(parts) < size:
             parts.append(1.0 if (ptype == "color" and len(parts) == 3) else 0.0)
@@ -70,11 +129,19 @@ def parse_wgsl_file(path: Path, shader_root: Path | None = None) -> WgslNodeSpec
         m_param = _PARAM_RE.match(line)
         if m_param:
             pname, ptype, raw_def, raw_bounds = m_param.groups()
-            ptype = ptype.lower()
+            ptype = _TYPE_ALIASES.get(ptype.lower(), ptype.lower())
             default_val = _parse_default(raw_def, ptype)
             min_v = max_v = None
             if raw_bounds:
-                bounds = [float(x.strip()) for x in raw_bounds.split(",") if x.strip()]
+                bounds: list[float] = []
+                for x in raw_bounds.split(","):
+                    xs = x.strip()
+                    if not xs:
+                        continue
+                    try:
+                        bounds.append(float(xs))
+                    except ValueError:
+                        pass
                 if len(bounds) >= 2:
                     min_v, max_v = bounds[0], bounds[1]
             params.append(
@@ -105,55 +172,76 @@ def parse_wgsl_file(path: Path, shader_root: Path | None = None) -> WgslNodeSpec
 
 _REGISTERED_CUSTOM_NODES: list[type] = []
 _CUSTOM_NODE_MTIMES: dict[Path, float] = {}
+_HAS_SCANNED: bool = False
 
 
 def _slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "_", text)[:40]
 
 
+def _prop_attr_name(param_name: str) -> str:
+    if param_name in _RESERVED_NODE_PROPS:
+        return f"param_{param_name}"
+    return param_name
+
+
 def _build_blender_node_class(spec: WgslNodeSpec):
     import bpy
+    from .graph_tree import _tag_view3d_redraw
 
     bl_idname = f"CuteNPRCustomWGSL_{_slug(spec.wgsl_path.stem)}"
     annotations: dict[str, Any] = {}
+    prop_map: list[tuple[str, str, str]] = []  # (wgsl_name, attr_name, param_type)
 
     for p in spec.params:
         label = p.name.replace("_", " ").title()
+        attr_name = _prop_attr_name(p.name)
+        prop_map.append((p.name, attr_name, p.param_type))
         if p.param_type == "float":
-            kw: dict[str, Any] = {"name": label, "default": float(p.default)}
+            kw: dict[str, Any] = {
+                "name": label,
+                "default": float(p.default),
+                "update": _tag_view3d_redraw,
+            }
             if p.min_val is not None:
                 kw["min"] = p.min_val
             if p.max_val is not None:
                 kw["max"] = p.max_val
-            annotations[p.name] = bpy.props.FloatProperty(**kw)
+            annotations[attr_name] = bpy.props.FloatProperty(**kw)
         elif p.param_type == "int":
-            kw = {"name": label, "default": int(p.default)}
+            kw = {
+                "name": label,
+                "default": int(p.default),
+                "update": _tag_view3d_redraw,
+            }
             if p.min_val is not None:
                 kw["min"] = int(p.min_val)
             if p.max_val is not None:
                 kw["max"] = int(p.max_val)
-            annotations[p.name] = bpy.props.IntProperty(**kw)
+            annotations[attr_name] = bpy.props.IntProperty(**kw)
         elif p.param_type == "bool":
-            annotations[p.name] = bpy.props.BoolProperty(name=label, default=bool(p.default))
+            annotations[attr_name] = bpy.props.BoolProperty(
+                name=label, default=bool(p.default), update=_tag_view3d_redraw
+            )
         elif p.param_type == "color":
-            annotations[p.name] = bpy.props.FloatVectorProperty(
+            annotations[attr_name] = bpy.props.FloatVectorProperty(
                 name=label,
                 subtype="COLOR",
                 size=4,
                 min=0.0,
                 max=1.0,
                 default=tuple(p.default),
+                update=_tag_view3d_redraw,
             )
         elif p.param_type in {"vec2", "vec3", "vec4"}:
             sz = int(p.param_type[-1])
-            annotations[p.name] = bpy.props.FloatVectorProperty(
+            annotations[attr_name] = bpy.props.FloatVectorProperty(
                 name=label,
                 size=sz,
                 default=tuple(p.default),
+                update=_tag_view3d_redraw,
             )
 
-    param_names = [p.name for p in spec.params]
-    param_types = {p.name: p.param_type for p in spec.params}
     rel_path = spec.rel_path
 
     def init(self, context):
@@ -161,21 +249,21 @@ def _build_blender_node_class(spec: WgslNodeSpec):
         self.outputs.new("CuteNPRTextureSocket", "Color")
 
     def draw_buttons(self, context, layout):
-        for pname in param_names:
-            layout.prop(self, pname)
+        for _, attr_name, _ in prop_map:
+            layout.prop(self, attr_name)
 
     def to_pass_dict(self, pass_id: str, in_res: str, out_res: str) -> dict[str, Any]:
         params_dict: dict[str, Any] = {}
-        for pname in param_names:
-            val = getattr(self, pname)
-            if param_types[pname] in {"color", "vec2", "vec3", "vec4"}:
-                params_dict[pname] = [float(x) for x in val]
-            elif param_types[pname] == "bool":
-                params_dict[pname] = bool(val)
-            elif param_types[pname] == "int":
-                params_dict[pname] = int(val)
+        for wgsl_name, attr_name, ptype in prop_map:
+            val = getattr(self, attr_name)
+            if ptype in {"color", "vec2", "vec3", "vec4"}:
+                params_dict[wgsl_name] = [float(x) for x in val]
+            elif ptype == "bool":
+                params_dict[wgsl_name] = bool(val)
+            elif ptype == "int":
+                params_dict[wgsl_name] = int(val)
             else:
-                params_dict[pname] = float(val)
+                params_dict[wgsl_name] = float(val)
         return {
             "id": pass_id,
             "kind": "custom_wgsl",
@@ -203,6 +291,7 @@ def _build_blender_node_class(spec: WgslNodeSpec):
 
 def scan_and_register_custom_nodes(force: bool = False) -> bool:
     """Scan shaders/custom/*.wgsl and register/reload Blender Node classes if changed."""
+    global _HAS_SCANNED
     import bpy
     from . import graph_tree
 
@@ -211,12 +300,13 @@ def scan_and_register_custom_nodes(force: bool = False) -> bool:
     wgsl_files = sorted(custom_dir.glob("*.wgsl")) if custom_dir.is_dir() else []
 
     current_mtimes = {p: p.stat().st_mtime for p in wgsl_files}
-    if not force and current_mtimes == _CUSTOM_NODE_MTIMES and _REGISTERED_CUSTOM_NODES:
+    if not force and _HAS_SCANNED and current_mtimes == _CUSTOM_NODE_MTIMES:
         return False
 
     unregister_custom_nodes()
     _CUSTOM_NODE_MTIMES.clear()
     _CUSTOM_NODE_MTIMES.update(current_mtimes)
+    _HAS_SCANNED = True
 
     for p in wgsl_files:
         try:
@@ -247,5 +337,7 @@ def register() -> None:
 
 
 def unregister() -> None:
+    global _HAS_SCANNED
     unregister_custom_nodes()
     _CUSTOM_NODE_MTIMES.clear()
+    _HAS_SCANNED = False

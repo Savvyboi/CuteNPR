@@ -350,6 +350,367 @@ addon.unregister()
         print("[PASS] test_blender_scene_edge_cases")
 
 
+def test_daemon_bug_sweep_regressions() -> None:
+    """Regressions for multi-pass uniform aliasing, shadowless graphs, broken custom WGSL, and g_motion."""
+    daemon = CuteNPRDaemonClient()
+    try:
+        daemon.ensure_session(64, 64, pixel_format="rgba32f", max_aovs=6)
+        pos = np.array(
+            [[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]],
+            dtype="<f4",
+        )
+        nrm = np.array([[0.0, -1.0, 0.0]] * 4, dtype="<f4")
+        uv = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype="<f4")
+        idx = np.array([0, 1, 2, 0, 2, 3], dtype="<u4")
+        daemon.request(
+            {
+                "type": "UpdateMesh",
+                "mesh_id": 10,
+                "geometry_hash": 10,
+                "positions_f32": pos.tobytes(),
+                "normals_f32": nrm.tobytes(),
+                "uvs_f32": uv.tobytes(),
+                "indices_u32": idx.tobytes(),
+            }
+        )
+        daemon.request(
+            {
+                "type": "UpdateLights",
+                "lights": [
+                    {
+                        "id": 1,
+                        "kind": "sun",
+                        "position": [0.0, -4.0, 4.0],
+                        "direction": [0.0, 0.8, -0.6],
+                        "color": [1.0, 1.0, 1.0],
+                        "intensity": 4.0,
+                        "spot_size": 0.785,
+                        "spot_blend": 0.15,
+                        "light_group": "KeyGroup",
+                        "cast_shadow": True,
+                    },
+                    {
+                        "id": 2,
+                        "kind": "area",
+                        "position": [0.0, -3.0, 0.5],
+                        "direction": [0.0, 1.0, 0.0],
+                        "color": [1.0, 0.9, 0.8],
+                        "intensity": 120.0,
+                        "spot_size": 0.785,
+                        "spot_blend": 0.15,
+                        "light_group": "AreaGroup",
+                        "cast_shadow": False,
+                    },
+                ],
+            }
+        )
+        # Orthographic-like camera facing +Y at the quad
+        view = [1, 0, 0, 0, 0, 0, -1, 0, 0, 1, 0, 0, 0, 0, -3, 1]
+        proj = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, -1.002, -1, 0, 0, -0.2002, 0]
+        daemon.request(
+            {
+                "type": "UpdateCamera",
+                "view_mat4": [float(x) for x in view],
+                "proj_mat4": [float(x) for x in proj],
+                "near": 0.1,
+                "far": 100.0,
+                "is_ortho": False,
+                "jitter_xy": [0.0, 0.0],
+                "world_bg": [0.1, 0.1, 0.1, 1.0],
+            }
+        )
+
+        def read_f32(resp_obj, aov_name):
+            off = resp_obj["aov_offsets"][aov_name]
+            mv = daemon.read_aov_view(off, 64 * 64 * 16)
+            try:
+                return np.frombuffer(mv, dtype="<f4").reshape(64, 64, 4).copy()
+            finally:
+                mv.release()
+
+        # 1. Two npr_lighting passes in one graph + NO shadows pass (tests uniform isolation + unshadowed light sync + lossless group hash)
+        multi_graph = {
+            "name": "MultiLightAndNoShadow",
+            "resources": [
+                {"name": "lit_key", "format": "Rgba16Float"},
+                {"name": "mask_key", "format": "Rgba8Unorm"},
+                {"name": "lit_none", "format": "Rgba16Float"},
+                {"name": "mask_none", "format": "Rgba8Unorm"},
+                {"name": "lit_area", "format": "Rgba16Float"},
+                {"name": "mask_area", "format": "Rgba8Unorm"},
+            ],
+            "passes": [
+                {
+                    "id": "gbuf",
+                    "kind": "gbuffer",
+                    "inputs": {},
+                    "outputs": {
+                        "albedo": "g_albedo",
+                        "normal": "g_normal",
+                        "ids": "g_ids",
+                        "motion": "g_motion",
+                        "depth": "g_depth",
+                    },
+                    "params": {},
+                },
+                {
+                    "id": "p_key",
+                    "kind": "npr_lighting",
+                    "inputs": {},
+                    "outputs": {"lit_color": "lit_key", "shadow_mask": "mask_key"},
+                    "params": {"light_group": "KeyGroup", "ambient_color": [0.0, 0.0, 0.0, 0.0]},
+                },
+                {
+                    "id": "p_none",
+                    "kind": "npr_lighting",
+                    "inputs": {},
+                    "outputs": {"lit_color": "lit_none", "shadow_mask": "mask_none"},
+                    "params": {"light_group": "NonExistent", "ambient_color": [0.0, 0.0, 0.0, 0.0]},
+                },
+                {
+                    "id": "p_area",
+                    "kind": "npr_lighting",
+                    "inputs": {},
+                    "outputs": {"lit_color": "lit_area", "shadow_mask": "mask_area"},
+                    "params": {"light_group": "AreaGroup", "ambient_color": [0.0, 0.0, 0.0, 0.0]},
+                },
+            ],
+            "final_output": "lit_key",
+            "aovs": {
+                "Combined": "lit_key",
+                "LitNone": "lit_none",
+                "LitArea": "lit_area",
+                "Motion": "g_motion",
+            },
+        }
+        daemon.request(
+            {
+                "type": "UpdateInstances",
+                "instances": [
+                    {
+                        "obj_id": 100,
+                        "mesh_id": 10,
+                        "material_id": 0,
+                        "transform_mat4": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+                    }
+                ],
+            }
+        )
+        ack = daemon.request({"type": "SetRenderGraph", "graph_json": json.dumps(multi_graph)})
+        assert ack["ok"], f"Multi-light graph rejected: {ack}"
+        r = daemon.render_frame(1, requested_aovs=["Combined", "LitNone", "LitArea", "Motion"], reset_history=True)
+        assert not r["shader_errors"], f"Unexpected errors: {r['shader_errors']}"
+        key_c = float(read_f32(r, "Combined")[32, 32, :3].mean())
+        none_c = float(read_f32(r, "LitNone")[32, 32, :3].mean())
+        area_c = float(read_f32(r, "LitArea")[32, 32, :3].mean())
+        print(f"[EdgeCase] Multi-pass light_group center lum: Key={key_c:.3f} None={none_c:.3f} Area={area_c:.3f}")
+        assert key_c > none_c + 0.2, f"Expected KeyGroup much brighter than NonExistent: {key_c} vs {none_c}"
+        assert area_c > none_c + 0.1, f"Expected AreaGroup brighter than NonExistent: {area_c} vs {none_c}"
+
+        # 2. Motion vector check: move instance -> non-zero motion; stay still next frame -> zero motion!
+        daemon.request(
+            {
+                "type": "UpdateInstances",
+                "instances": [
+                    {
+                        "obj_id": 100,
+                        "mesh_id": 10,
+                        "material_id": 0,
+                        "transform_mat4": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.4, 0, 0, 1],
+                    }
+                ],
+            }
+        )
+        r_move = daemon.render_frame(2, requested_aovs=["Motion"])
+        m_move = read_f32(r_move, "Motion")
+        move_mag = float(np.abs(m_move[32, 32, :2]).max())
+        r_still = daemon.render_frame(3, requested_aovs=["Motion"])
+        m_still = read_f32(r_still, "Motion")
+        still_mag = float(np.abs(m_still[32, 32, :2]).max())
+        print(f"[EdgeCase] g_motion moved={move_mag:.5f} still={still_mag:.5f}")
+        assert move_mag > 0.02, f"Expected non-zero motion after move, got {move_mag}"
+        assert still_mag < 1e-4, f"Expected ~0 motion on static frame (stale prev_model bug!), got {still_mag}"
+
+        # 3. Missing custom WGSL reading g_albedo (Rgba8UnormSrgb) -> Rgba16Float fallback must not crash or leak duplicate errors
+        broken_graph = {
+            "name": "BrokenCustomFallback",
+            "resources": [{"name": "out", "format": "Rgba16Float"}],
+            "passes": [
+                {
+                    "id": "gbuf",
+                    "kind": "gbuffer",
+                    "inputs": {},
+                    "outputs": {
+                        "albedo": "g_albedo",
+                        "normal": "g_normal",
+                        "ids": "g_ids",
+                        "motion": "g_motion",
+                        "depth": "g_depth",
+                    },
+                    "params": {},
+                },
+                {
+                    "id": "bad",
+                    "kind": "custom_wgsl",
+                    "inputs": {"color": "g_albedo"},
+                    "outputs": {"color": "out"},
+                    "params": {},
+                    "wgsl_path": "custom/__does_not_exist__.wgsl",
+                },
+            ],
+            "final_output": "out",
+            "aovs": {"Combined": "out"},
+        }
+        ack_b = daemon.request({"type": "SetRenderGraph", "graph_json": json.dumps(broken_graph)})
+        assert ack_b["ok"], ack_b
+        rb1 = daemon.render_frame(4, requested_aovs=["Combined"])
+        rb2 = daemon.render_frame(5, requested_aovs=["Combined"])
+        assert daemon.is_alive, "Daemon died on format-mismatched custom_wgsl fallback!"
+        assert len(rb1["shader_errors"]) == 1, f"Expected 1 error, got {rb1['shader_errors']}"
+        assert len(rb2["shader_errors"]) == 1, f"Duplicate error leak: {rb2['shader_errors']}"
+        print("[PASS] test_daemon_bug_sweep_regressions")
+    finally:
+        daemon.shutdown()
+
+
+def test_blender_bug_sweep_regressions() -> None:
+    if not os.path.isfile(BLENDER_EXE):
+        print("[SKIP] Blender 5.1 not found")
+        return
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_dir = Path(tmpdir)
+        script = f"""
+import sys, math, bpy
+from pathlib import Path
+from mathutils import Vector, Euler
+sys.path.insert(0, {repr(str(REPO_ROOT))})
+import addon
+from addon.nodes import wgsl_parser
+addon.register()
+
+# 1. Empty custom/ directory scan idempotency (no infinite re-register loop)
+orig_resolve = wgsl_parser.resolve_shader_dir
+empty_root = Path({repr(str(out_dir / 'empty_shaders'))})
+(empty_root / 'custom').mkdir(parents=True, exist_ok=True)
+wgsl_parser.resolve_shader_dir = lambda: empty_root
+try:
+    wgsl_parser.scan_and_register_custom_nodes(force=True)
+    changed_again = wgsl_parser.scan_and_register_custom_nodes(force=False)
+    assert changed_again is False, "Empty custom/ folder triggered redundant re-registration!"
+finally:
+    wgsl_parser.resolve_shader_dir = orig_resolve
+    wgsl_parser.scan_and_register_custom_nodes(force=True)
+
+# 2. Reserved bpy.types.Node property name (@param color: color = ...) collision safety
+res_wgsl = empty_root / 'custom' / '_test_reserved.wgsl'
+res_wgsl.write_text(
+    '// @node_name: "Reserved Test"\\n'
+    '// @param color: color = (1.0, 0.2, 0.3)\\n'
+    '// @param gain: f32 = 1.5\\n',
+    encoding='utf-8',
+)
+spec = wgsl_parser.parse_wgsl_file(res_wgsl, shader_root=empty_root)
+cls = wgsl_parser._build_blender_node_class(spec)
+bpy.utils.register_class(cls)
+try:
+    tmp_nt = bpy.data.node_groups.new('ResNT', 'CuteNPRRenderGraphTree')
+    nd = tmp_nt.nodes.new(cls.bl_idname)
+    pd = nd.to_pass_dict('p0', 'g_albedo', 'out')
+    assert 'color' in pd['params'] and abs(pd['params']['color'][3] - 1.0) < 1e-5, pd
+    assert 'gain' in pd['params'] and abs(pd['params']['gain'] - 1.5) < 1e-5, pd
+finally:
+    bpy.utils.unregister_class(cls)
+
+# 3. Default custom graph operator works with BOTH use_taa=True and use_taa=False
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+cam_d = bpy.data.cameras.new('Cam')
+cam_o = bpy.data.objects.new('Cam', cam_d)
+bpy.context.collection.objects.link(cam_o)
+cam_o.location = Vector((0.0, -4.5, 0.8))
+cam_o.rotation_euler = (Vector((0.0, 0.0, 0.0)) - cam_o.location).to_track_quat('-Z', 'Y').to_euler()
+# Scaled camera must not shrink the view matrix
+cam_o.scale = (2.0, 2.0, 2.0)
+scene.camera = cam_o
+
+ld = bpy.data.lights.new('Sun', 'SUN')
+ld.energy = 3.5
+lo = bpy.data.objects.new('Sun', ld)
+bpy.context.collection.objects.link(lo)
+lo.rotation_euler = Euler((math.radians(45), math.radians(15), math.radians(-30)), 'XYZ')
+
+# Zero-scale object must not produce NaNs
+bpy.ops.mesh.primitive_cube_add(size=1.0, location=(1.5, 0.0, 0.0))
+zobj = bpy.context.active_object
+zobj.scale = (0.0, 0.0, 0.0)
+
+bpy.ops.mesh.primitive_monkey_add(size=2.0, location=(0.0, 0.0, 0.0))
+mk = bpy.context.active_object
+m = bpy.data.materials.new('GreenOutlineMat')
+m.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.85, 0.4, 0.35, 1.0)
+m.cutenpr_material.use_override = True
+m.cutenpr_material.outline_color = (0.0, 1.0, 0.0, 1.0)
+m.cutenpr_material.cel_bands = 4
+mk.data.materials.append(m)
+
+# Geometry Nodes Set Material override test
+bpy.ops.mesh.primitive_plane_add(size=1.2, location=(-1.5, 0.0, 0.0))
+gn_plane = bpy.context.active_object
+gn_plane.rotation_euler = Euler((math.radians(90), 0, 0), 'XYZ')
+gn_mat = bpy.data.materials.new('GNBlueMat')
+gn_mat.node_tree.nodes['Principled BSDF'].inputs['Base Color'].default_value = (0.05, 0.25, 0.95, 1.0)
+gn_mod = gn_plane.modifiers.new('GNSetMat', 'NODES')
+gn_tree = bpy.data.node_groups.new('GNSetMatTree', 'GeometryNodeTree')
+gn_mod.node_group = gn_tree
+gn_tree.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
+gn_tree.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+gi = gn_tree.nodes.new('NodeGroupInput')
+go = gn_tree.nodes.new('NodeGroupOutput')
+sm = gn_tree.nodes.new('GeometryNodeSetMaterial')
+sm.inputs['Material'].default_value = gn_mat
+gn_tree.links.new(gi.outputs['Geometry'], sm.inputs['Geometry'])
+gn_tree.links.new(sm.outputs['Geometry'], go.inputs['Geometry'])
+
+scene.render.engine = 'CUTE_NPR'
+scene.render.resolution_x = 160
+scene.render.resolution_y = 120
+scene.render.resolution_percentage = 100
+scene.render.image_settings.file_format = 'PNG'
+scene.render.image_settings.color_mode = 'RGBA'
+
+bpy.ops.cutenpr.create_default_graph()
+scene.cutenpr_settings.use_taa = True
+scene.render.filepath = {repr(str(out_dir / 'default_graph_taa_on.png'))}
+bpy.ops.render.render(write_still=True)
+
+scene.cutenpr_settings.use_taa = False
+scene.render.filepath = {repr(str(out_dir / 'default_graph_taa_off.png'))}
+bpy.ops.render.render(write_still=True)
+
+addon.unregister()
+"""
+        _run_blender_expr(script)
+        on_img = read_png_rgba(out_dir / "default_graph_taa_on.png")
+        off_img = read_png_rgba(out_dir / "default_graph_taa_off.png")
+        assert on_img[..., :3].std() > 12.0, "Default custom graph with TAA on looks flat"
+        assert off_img[..., :3].std() > 12.0, "Default custom graph with TAA off looks flat"
+        # Geometry Nodes Set Material blue plane should show strongly blue on left side
+        blue_mask = (off_img[:, :55, 2] > 140) & (off_img[:, :55, 2] > off_img[:, :55, 0] + 50)
+        assert blue_mask.sum() > 100, f"Expected GN Set Material blue pixels, got {int(blue_mask.sum())}"
+        # Material override green outline should appear around Suzanne (center region)
+        center = off_img[:, 50:120, :3].astype(np.int32)
+        green_outline = (center[..., 1] > 140) & (center[..., 1] > center[..., 0] + 40) & (center[..., 1] > center[..., 2] + 40)
+        assert green_outline.sum() > 10, f"Expected green overridden outline pixels, got {int(green_outline.sum())}"
+        # TAA on and off should still closely match on the same scene
+        s = compute_ssim(on_img, off_img)
+        print(f"[EdgeCase] DefaultGraph TAA on vs off SSIM={s:.4f}, gn_blue={int(blue_mask.sum())}, green_outline={int(green_outline.sum())}")
+        assert s > 0.90, f"TAA off bypass mismatch vs TAA on: SSIM={s:.4f}"
+        print("[PASS] test_blender_bug_sweep_regressions")
+
+
 if __name__ == "__main__":
     test_daemon_odd_resolutions_cycle_and_resizes()
+    test_daemon_bug_sweep_regressions()
     test_blender_scene_edge_cases()
+    test_blender_bug_sweep_regressions()

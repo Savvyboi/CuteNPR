@@ -21,6 +21,16 @@ from . import _msgpack
 
 MAX_FRAME_BYTES = 256 * 1024 * 1024
 _PIPE_WRITE_CHUNK = 1024 * 1024
+_SHM_SEQ_LOCK = threading.Lock()
+_SHM_GLOBAL_SEQ = 0
+
+
+def _next_shm_name() -> str:
+    global _SHM_GLOBAL_SEQ
+    with _SHM_SEQ_LOCK:
+        _SHM_GLOBAL_SEQ += 1
+        seq = _SHM_GLOBAL_SEQ
+    return f"cnpr_{os.getpid()}_{seq}"[:28]
 
 if sys.platform == "win32":
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -123,7 +133,7 @@ class _WinPipeChannel:
         read_bytes = ctypes.wintypes.DWORD(0)
         total = 0
         while total < n:
-            rem = n - total
+            rem = min(n - total, _PIPE_WRITE_CHUNK)
             buf = (ctypes.c_ubyte * rem)()
             ok = _kernel32.ReadFile(
                 self._handle,
@@ -142,7 +152,7 @@ class _WinPipeChannel:
         return bytes(out)
 
     def close(self) -> None:
-        if self._handle is not None:
+        if self._handle not in (None, _INVALID_HANDLE_VALUE):
             _kernel32.CloseHandle(self._handle)
             self._handle = None
 
@@ -228,10 +238,20 @@ class CuteNPRDaemonClient:
         self._slot: int = 0
         self._stderr_lines: collections.deque[str] = collections.deque(maxlen=200)
         self._stderr_thread: threading.Thread | None = None
+        self._generation: int = 0
+        self.last_sync_owner: int = 0
         self.status_banner: str = ""
         self.last_shader_errors: list[dict[str, Any]] = []
         self.last_graph_json: str = ""
         self.needs_full_sync: bool = True
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
 
     @property
     def is_alive(self) -> bool:
@@ -348,12 +368,14 @@ class CuteNPRDaemonClient:
                 try:
                     if proc.stdout is None:
                         return
+                    sent_ready = False
                     for raw in iter(proc.stdout.readline, b""):
-                        s = raw.decode("utf-8", errors="replace").strip()
-                        if s:
-                            ready_q.put(s)
-                            if s == "READY":
-                                return
+                        if not sent_ready:
+                            s = raw.decode("utf-8", errors="replace").strip()
+                            if s:
+                                ready_q.put(s)
+                                if s == "READY":
+                                    sent_ready = True
                 except Exception:
                     pass
 
@@ -364,8 +386,11 @@ class CuteNPRDaemonClient:
             ready = False
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
+                    rc = proc.returncode
+                    tail = self.stderr_tail
+                    self._cleanup_connection()
                     raise RuntimeError(
-                        f"CuteNPR sidecar exited prematurely ({proc.returncode}): {self.stderr_tail}"
+                        f"CuteNPR sidecar exited prematurely ({rc}): {tail}"
                     )
                 try:
                     line = ready_q.get(timeout=0.05)
@@ -376,15 +401,22 @@ class CuteNPRDaemonClient:
                     continue
 
             if not ready:
+                tail = self.stderr_tail
                 self._cleanup_connection()
                 raise RuntimeError(
-                    f"CuteNPR sidecar timed out waiting for READY: {self.stderr_tail}"
+                    f"CuteNPR sidecar timed out waiting for READY: {tail}"
                 )
 
-            if sys.platform == "win32":
-                self._channel = _WinPipeChannel(ipc_name)
-            else:
-                self._channel = _UnixSocketChannel(ipc_name)
+            try:
+                if sys.platform == "win32":
+                    self._channel = _WinPipeChannel(ipc_name)
+                else:
+                    self._channel = _UnixSocketChannel(ipc_name)
+            except Exception:
+                self._cleanup_connection()
+                raise
+            self._generation += 1
+            self.last_sync_owner = 0
             self.last_graph_json = ""
             self.needs_full_sync = True
 
@@ -413,8 +445,7 @@ class CuteNPRDaemonClient:
             slot_bytes = width * height * bpp * max(1, max_aovs)
             total_bytes = slot_bytes * 2
 
-            self._shm_seq += 1
-            shm_name = f"cnpr_{os.getpid()}_{self._shm_seq}"[:28]
+            shm_name = _next_shm_name()
             self._shm = shared_memory.SharedMemory(
                 name=shm_name,
                 create=True,
@@ -426,18 +457,25 @@ class CuteNPRDaemonClient:
             self._pixel_format = pixel_format
             self._max_aovs = max_aovs
 
-            resp = self.request(
-                {
-                    "type": "InitSession",
-                    "width": width,
-                    "height": height,
-                    "shm_name": self._shm_name,
-                    "pixel_format": pixel_format,
-                    "max_aovs": max_aovs,
-                }
-            )
-            if not resp.get("ok", False):
-                raise RuntimeError(f"InitSession failed: {resp.get('message')}")
+            try:
+                resp = self.request(
+                    {
+                        "type": "InitSession",
+                        "width": width,
+                        "height": height,
+                        "shm_name": self._shm_name,
+                        "pixel_format": pixel_format,
+                        "max_aovs": max_aovs,
+                    }
+                )
+                if not resp.get("ok", False):
+                    raise RuntimeError(f"InitSession failed: {resp.get('message')}")
+            except Exception:
+                self._close_shm()
+                self._width = 0
+                self._height = 0
+                self._pixel_format = ""
+                raise
 
     def _send_and_recv(self, msg: dict[str, Any]) -> dict[str, Any]:
         if self._channel is None:
@@ -494,8 +532,12 @@ class CuteNPRDaemonClient:
             return resp
 
     def read_aov_view(self, aov_offset: int, byte_len: int) -> memoryview:
-        if self._shm is None:
+        if self._shm is None or self._shm.buf is None:
             raise RuntimeError("Shared memory is not initialized")
+        if aov_offset < 0 or byte_len < 0 or aov_offset + byte_len > len(self._shm.buf):
+            raise ValueError(
+                f"Shared memory read out of bounds: offset={aov_offset} len={byte_len} cap={len(self._shm.buf)}"
+            )
         return memoryview(self._shm.buf)[aov_offset : aov_offset + byte_len]
 
 

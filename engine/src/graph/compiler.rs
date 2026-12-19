@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use serde_json::Value;
+use wgpu::util::DeviceExt;
 
 use crate::ipc::ShaderError;
 use crate::passes::gbuffer::GBufferTargets;
@@ -64,7 +65,9 @@ pub fn parse_wgsl_params(src: &str) -> Vec<WgslParamDecl> {
             Some((t, a)) => (t.trim(), a.trim()),
             None => (rhs.trim(), ""),
         };
-        let kind = match type_part {
+        let type_lower = type_part.to_ascii_lowercase();
+        let is_color = type_lower == "color";
+        let kind = match type_lower.as_str() {
             "float" | "f32" => ParamKind::Float,
             "int" | "i32" => ParamKind::Int,
             "bool" => ParamKind::Bool,
@@ -75,7 +78,7 @@ pub fn parse_wgsl_params(src: &str) -> Vec<WgslParamDecl> {
         };
         // Strip optional [min, max] suffix
         let def_str = after_eq.split('[').next().unwrap_or("").trim();
-        let default_nums = parse_default_nums(def_str, kind);
+        let default_nums = parse_default_nums(def_str, kind, is_color);
         out.push(WgslParamDecl {
             name,
             kind,
@@ -85,7 +88,7 @@ pub fn parse_wgsl_params(src: &str) -> Vec<WgslParamDecl> {
     out
 }
 
-fn parse_default_nums(s: &str, kind: ParamKind) -> Vec<f32> {
+fn parse_default_nums(s: &str, kind: ParamKind, is_color: bool) -> Vec<f32> {
     let expected = match kind {
         ParamKind::Float | ParamKind::Int | ParamKind::Bool => 1,
         ParamKind::Vec2 => 2,
@@ -103,7 +106,11 @@ fn parse_default_nums(s: &str, kind: ParamKind) -> Vec<f32> {
         .split(',')
         .filter_map(|p| p.trim().parse::<f32>().ok())
         .collect();
-    nums.resize(expected, 0.0);
+    while nums.len() < expected {
+        let pad = if is_color && nums.len() == 3 { 1.0 } else { 0.0 };
+        nums.push(pad);
+    }
+    nums.truncate(expected);
     nums
 }
 
@@ -149,13 +156,13 @@ pub fn pack_params_bytes(decls: &[WgslParamDecl], json_params: &Value) -> Vec<u8
             }
             ParamKind::Vec2 | ParamKind::Vec3 | ParamKind::Vec4 => {
                 let count = size / 4;
-                for i in 0..count {
+                for (i, &def_v) in d.default_nums.iter().enumerate().take(count) {
                     let f = val
                         .and_then(|v| v.as_array())
                         .and_then(|a| a.get(i))
                         .and_then(|x| x.as_f64())
                         .map(|x| x as f32)
-                        .unwrap_or(d.default_nums[i]);
+                        .unwrap_or(def_v);
                     buf.extend_from_slice(&f.to_le_bytes());
                 }
             }
@@ -236,7 +243,6 @@ pub struct CustomWgslPass {
     pub params_decl: Vec<WgslParamDecl>,
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
-    uniform_buf: wgpu::Buffer,
 }
 
 impl CustomWgslPass {
@@ -379,20 +385,11 @@ impl CustomWgslPass {
             });
         }
 
-        let buf_size = pack_params_bytes(&params_decl, &Value::Object(Default::default())).len();
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("custom_wgsl_uniform"),
-            size: buf_size as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         Ok(Self {
             file_label: file_label.to_string(),
             params_decl,
             pipeline,
             bgl,
-            uniform_buf,
         })
     }
 
@@ -400,7 +397,7 @@ impl CustomWgslPass {
     pub fn execute(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         scene: &SceneState,
         gbuf: &GBufferTargets,
@@ -409,7 +406,11 @@ impl CustomWgslPass {
         params_json: &Value,
     ) {
         let bytes = pack_params_bytes(&self.params_decl, params_json);
-        queue.write_buffer(&self.uniform_buf, 0, &bytes);
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("custom_wgsl_uniform"),
+            contents: &bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
 
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("custom_wgsl_bg"),
@@ -421,7 +422,7 @@ impl CustomWgslPass {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: self.uniform_buf.as_entire_binding(),
+                    resource: uniform_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -573,5 +574,21 @@ mod tests {
         let err = validate_wgsl("bad.wgsl", &full, prelude_lines).unwrap_err();
         assert_eq!(err.file, "bad.wgsl");
         assert_eq!(err.line, 4, "Expected error on line 4, got: {err:?}");
+    }
+
+    #[test]
+    fn test_case_insensitive_types_and_color_alpha_default() {
+        let src = "// @param tint: Color = (1.0, 0.2, 0.3)\n\
+                   // @param gain: FLOAT = 2.0\n\
+                   // @param steps: Int = 3\n\
+                   // @param vec_raw: VEC4 = (0.1, 0.2, 0.3)\n";
+        let params = parse_wgsl_params(src);
+        assert_eq!(params.len(), 4);
+        assert_eq!(params[0].kind, ParamKind::Vec4);
+        assert_eq!(params[0].default_nums, vec![1.0, 0.2, 0.3, 1.0]);
+        assert_eq!(params[1].kind, ParamKind::Float);
+        assert_eq!(params[2].kind, ParamKind::Int);
+        assert_eq!(params[3].kind, ParamKind::Vec4);
+        assert_eq!(params[3].default_nums, vec![0.1, 0.2, 0.3, 0.0]);
     }
 }

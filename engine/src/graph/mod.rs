@@ -191,22 +191,77 @@ impl ResourcePool {
         for res in &graph.resources {
             needed.insert(res.name.clone(), parse_format(&res.format));
         }
-        // Ensure implicit outputs used by standard passes have sensible formats if omitted from resources[]
+        // Enforce pass-required output formats so mismatched declarations cannot panic pipelines.
         for p in &graph.passes {
             if !p.enabled {
                 continue;
             }
-            for (slot, res_name) in &p.outputs {
-                if matches!(
-                    res_name.as_str(),
+            let ensure_out = |needed: &mut HashMap<String, wgpu::TextureFormat>,
+                              name: &str,
+                              fmt: wgpu::TextureFormat| {
+                if !matches!(
+                    name,
                     "g_albedo" | "g_normal" | "g_ids" | "g_motion" | "g_depth" | "shadow_atlas"
                 ) {
-                    continue;
+                    needed.insert(name.to_string(), fmt);
                 }
-                needed.entry(res_name.clone()).or_insert_with(|| match slot.as_str() {
-                    "shadow_mask" | "edge_mask" => wgpu::TextureFormat::Rgba8Unorm,
-                    _ => wgpu::TextureFormat::Rgba16Float,
-                });
+            };
+            match p.kind.as_str() {
+                "npr_lighting" => {
+                    let lit = p.outputs.get("lit_color").map(|s| s.as_str()).unwrap_or("lit_color");
+                    let mask = p
+                        .outputs
+                        .get("shadow_mask")
+                        .map(|s| s.as_str())
+                        .unwrap_or("shadow_mask");
+                    ensure_out(&mut needed, lit, wgpu::TextureFormat::Rgba16Float);
+                    ensure_out(&mut needed, mask, wgpu::TextureFormat::Rgba8Unorm);
+                }
+                "edge_detect" => {
+                    let col = p.outputs.get("color").map(|s| s.as_str()).unwrap_or("outlined");
+                    let edges = p.outputs.get("edge_mask").map(|s| s.as_str()).unwrap_or("edges");
+                    ensure_out(&mut needed, col, wgpu::TextureFormat::Rgba16Float);
+                    ensure_out(&mut needed, edges, wgpu::TextureFormat::Rgba8Unorm);
+                }
+                "stylize" => {
+                    let col = p.outputs.get("color").map(|s| s.as_str()).unwrap_or("stylized");
+                    ensure_out(&mut needed, col, wgpu::TextureFormat::Rgba16Float);
+                }
+                "forward_alpha" => {
+                    let col = p
+                        .outputs
+                        .get("color")
+                        .or_else(|| p.inputs.get("color"))
+                        .map(|s| s.as_str())
+                        .unwrap_or("outlined");
+                    ensure_out(&mut needed, col, wgpu::TextureFormat::Rgba16Float);
+                }
+                "taa" => {
+                    let col = p
+                        .outputs
+                        .get("color")
+                        .map(|s| s.as_str())
+                        .unwrap_or(&graph.final_output);
+                    ensure_out(&mut needed, col, wgpu::TextureFormat::Rgba16Float);
+                }
+                "custom_wgsl" => {
+                    let col = p.outputs.get("color").map(|s| s.as_str()).unwrap_or("final");
+                    ensure_out(&mut needed, col, wgpu::TextureFormat::Rgba16Float);
+                }
+                _ => {
+                    for (slot, res_name) in &p.outputs {
+                        if matches!(
+                            res_name.as_str(),
+                            "g_albedo" | "g_normal" | "g_ids" | "g_motion" | "g_depth" | "shadow_atlas"
+                        ) {
+                            continue;
+                        }
+                        needed.entry(res_name.clone()).or_insert_with(|| match slot.as_str() {
+                            "shadow_mask" | "edge_mask" => wgpu::TextureFormat::Rgba8Unorm,
+                            _ => wgpu::TextureFormat::Rgba16Float,
+                        });
+                    }
+                }
             }
         }
         if !matches!(
@@ -281,9 +336,10 @@ pub struct RenderGraphExecutor {
     gbuffer_targets: Option<GBufferTargets>,
     pool: ResourcePool,
     custom_passes: HashMap<String, CustomWgslPass>,
+    failed_custom_shaders: HashSet<String>,
     graph: RenderGraphDef,
     sorted_order: Vec<usize>,
-    pub persistent_errors: Vec<ShaderError>,
+    persistent_errors: HashMap<String, ShaderError>,
 }
 
 impl RenderGraphExecutor {
@@ -353,10 +409,19 @@ impl RenderGraphExecutor {
             gbuffer_targets: None,
             pool: ResourcePool::new(),
             custom_passes: HashMap::new(),
+            failed_custom_shaders: HashSet::new(),
             graph,
             sorted_order,
-            persistent_errors: Vec::new(),
+            persistent_errors: HashMap::new(),
         })
+    }
+
+    pub fn current_errors(&self) -> Vec<ShaderError> {
+        let mut keys: Vec<&String> = self.persistent_errors.keys().collect();
+        keys.sort();
+        keys.into_iter()
+            .filter_map(|k| self.persistent_errors.get(k).cloned())
+            .collect()
     }
 
     pub fn set_graph(&mut self, device: &wgpu::Device, graph_json: &str) -> Result<(), String> {
@@ -365,12 +430,15 @@ impl RenderGraphExecutor {
         let order = toposort_passes(&graph.passes)?;
 
         // Pre-compile any custom_wgsl passes declared in the graph
-        self.persistent_errors.clear();
+        self.persistent_errors.retain(|k, _| !k.starts_with("custom:"));
+        self.failed_custom_shaders.clear();
         for p in &graph.passes {
             if p.enabled && p.kind == "custom_wgsl" {
                 if let Some(ref rel) = p.wgsl_path {
+                    let err_key = format!("custom:{rel}");
                     if let Err(err) = self.compile_custom_shader(device, rel) {
-                        self.persistent_errors.push(err);
+                        self.persistent_errors.insert(err_key, err);
+                        self.failed_custom_shaders.insert(rel.clone());
                     }
                 }
             }
@@ -428,93 +496,185 @@ impl RenderGraphExecutor {
         changed_paths: &[PathBuf],
     ) -> (bool, Vec<ShaderError>) {
         if changed_paths.is_empty() {
-            return (false, self.persistent_errors.clone());
+            return (false, self.current_errors());
         }
-        let mut errors = Vec::new();
         let mut any_reloaded = false;
 
-        let changed_names: Vec<String> = changed_paths
+        let changed_names: HashSet<String> = changed_paths
             .iter()
             .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()))
             .collect();
 
-        if changed_names.iter().any(|n| n == "common.wgsl") {
+        let common_changed = changed_names.contains("common.wgsl");
+        if common_changed {
             self.common_wgsl = read_shader(&self.shader_dir, "common.wgsl", COMMON_WGSL_FALLBACK);
             any_reloaded = true;
         }
 
-        for name in &changed_names {
-            match name.as_str() {
-                "gbuffer.wgsl" => {
-                    let s = read_shader(&self.shader_dir, "gbuffer.wgsl", GBUFFER_WGSL_FALLBACK);
-                    match validate_wgsl("gbuffer.wgsl", &s, 0)
-                        .and_then(|_| GBufferPass::new(device, &s).map_err(|m| ShaderError {
-                            file: "gbuffer.wgsl".into(),
-                            line: 1,
-                            column: 1,
-                            message: m,
-                        })) {
-                        Ok(p) => {
-                            self.gbuffer_pass = p;
-                            any_reloaded = true;
-                        }
-                        Err(e) => errors.push(e),
-                    }
+        let recompile_gbuffer = changed_names.contains("gbuffer.wgsl");
+        let recompile_shadows = changed_names.contains("shadows.wgsl");
+        let recompile_lighting = common_changed || changed_names.contains("npr_lighting.wgsl");
+        let recompile_edge = common_changed || changed_names.contains("edge_detect.wgsl");
+        let recompile_stylize = common_changed || changed_names.contains("stylize.wgsl");
+        let recompile_fwd = common_changed || changed_names.contains("forward_alpha.wgsl");
+        let recompile_taa = changed_names.contains("taa.wgsl");
+
+        if recompile_gbuffer {
+            let s = read_shader(&self.shader_dir, "gbuffer.wgsl", GBUFFER_WGSL_FALLBACK);
+            match validate_wgsl("gbuffer.wgsl", &s, 0).and_then(|_| {
+                GBufferPass::new(device, &s).map_err(|m| ShaderError {
+                    file: "gbuffer.wgsl".into(),
+                    line: 1,
+                    column: 1,
+                    message: m,
+                })
+            }) {
+                Ok(p) => {
+                    self.gbuffer_pass = p;
+                    self.persistent_errors.remove("builtin:gbuffer.wgsl");
+                    any_reloaded = true;
                 }
-                "npr_lighting.wgsl" => {
-                    let raw = read_shader(&self.shader_dir, "npr_lighting.wgsl", LIGHTING_WGSL_FALLBACK);
-                    match compile_builtin_with_common(device, &self.common_wgsl, "npr_lighting.wgsl", &raw)
-                        .and_then(|f| NprLightingPass::new(device, &f).map_err(|m| ShaderError {
-                            file: "npr_lighting.wgsl".into(),
-                            line: 1,
-                            column: 1,
-                            message: m,
-                        })) {
-                        Ok(p) => {
-                            self.lighting_pass = p;
-                            any_reloaded = true;
-                        }
-                        Err(e) => errors.push(e),
-                    }
+                Err(e) => {
+                    self.persistent_errors.insert("builtin:gbuffer.wgsl".into(), e);
                 }
-                "edge_detect.wgsl" => {
-                    let raw = read_shader(&self.shader_dir, "edge_detect.wgsl", EDGE_WGSL_FALLBACK);
-                    match compile_builtin_with_common(device, &self.common_wgsl, "edge_detect.wgsl", &raw)
-                        .and_then(|f| EdgeDetectPass::new(device, &f).map_err(|m| ShaderError {
-                            file: "edge_detect.wgsl".into(),
-                            line: 1,
-                            column: 1,
-                            message: m,
-                        })) {
-                        Ok(p) => {
-                            self.edge_pass = p;
-                            any_reloaded = true;
-                        }
-                        Err(e) => errors.push(e),
-                    }
+            }
+        }
+        if recompile_shadows {
+            let s = read_shader(&self.shader_dir, "shadows.wgsl", SHADOWS_WGSL_FALLBACK);
+            match validate_wgsl("shadows.wgsl", &s, 0).and_then(|_| {
+                ShadowsPass::new(device, &s).map_err(|m| ShaderError {
+                    file: "shadows.wgsl".into(),
+                    line: 1,
+                    column: 1,
+                    message: m,
+                })
+            }) {
+                Ok(p) => {
+                    self.shadows_pass = p;
+                    self.persistent_errors.remove("builtin:shadows.wgsl");
+                    any_reloaded = true;
                 }
-                "stylize.wgsl" => {
-                    let raw = read_shader(&self.shader_dir, "stylize.wgsl", STYLIZE_WGSL_FALLBACK);
-                    match compile_builtin_with_common(device, &self.common_wgsl, "stylize.wgsl", &raw)
-                        .and_then(|f| StylizePass::new(device, &f).map_err(|m| ShaderError {
-                            file: "stylize.wgsl".into(),
-                            line: 1,
-                            column: 1,
-                            message: m,
-                        })) {
-                        Ok(p) => {
-                            self.stylize_pass = p;
-                            any_reloaded = true;
-                        }
-                        Err(e) => errors.push(e),
-                    }
+                Err(e) => {
+                    self.persistent_errors.insert("builtin:shadows.wgsl".into(), e);
                 }
-                _ => {}
+            }
+        }
+        if recompile_lighting {
+            let raw = read_shader(&self.shader_dir, "npr_lighting.wgsl", LIGHTING_WGSL_FALLBACK);
+            match compile_builtin_with_common(device, &self.common_wgsl, "npr_lighting.wgsl", &raw)
+                .and_then(|f| {
+                    NprLightingPass::new(device, &f).map_err(|m| ShaderError {
+                        file: "npr_lighting.wgsl".into(),
+                        line: 1,
+                        column: 1,
+                        message: m,
+                    })
+                }) {
+                Ok(p) => {
+                    self.lighting_pass = p;
+                    self.persistent_errors.remove("builtin:npr_lighting.wgsl");
+                    any_reloaded = true;
+                }
+                Err(e) => {
+                    self.persistent_errors
+                        .insert("builtin:npr_lighting.wgsl".into(), e);
+                }
+            }
+        }
+        if recompile_edge {
+            let raw = read_shader(&self.shader_dir, "edge_detect.wgsl", EDGE_WGSL_FALLBACK);
+            match compile_builtin_with_common(device, &self.common_wgsl, "edge_detect.wgsl", &raw)
+                .and_then(|f| {
+                    EdgeDetectPass::new(device, &f).map_err(|m| ShaderError {
+                        file: "edge_detect.wgsl".into(),
+                        line: 1,
+                        column: 1,
+                        message: m,
+                    })
+                }) {
+                Ok(p) => {
+                    self.edge_pass = p;
+                    self.persistent_errors.remove("builtin:edge_detect.wgsl");
+                    any_reloaded = true;
+                }
+                Err(e) => {
+                    self.persistent_errors
+                        .insert("builtin:edge_detect.wgsl".into(), e);
+                }
+            }
+        }
+        if recompile_stylize {
+            let raw = read_shader(&self.shader_dir, "stylize.wgsl", STYLIZE_WGSL_FALLBACK);
+            match compile_builtin_with_common(device, &self.common_wgsl, "stylize.wgsl", &raw)
+                .and_then(|f| {
+                    StylizePass::new(device, &f).map_err(|m| ShaderError {
+                        file: "stylize.wgsl".into(),
+                        line: 1,
+                        column: 1,
+                        message: m,
+                    })
+                }) {
+                Ok(p) => {
+                    self.stylize_pass = p;
+                    self.persistent_errors.remove("builtin:stylize.wgsl");
+                    any_reloaded = true;
+                }
+                Err(e) => {
+                    self.persistent_errors
+                        .insert("builtin:stylize.wgsl".into(), e);
+                }
+            }
+        }
+        if recompile_fwd {
+            let raw = read_shader(
+                &self.shader_dir,
+                "forward_alpha.wgsl",
+                FORWARD_ALPHA_WGSL_FALLBACK,
+            );
+            match compile_builtin_with_common(device, &self.common_wgsl, "forward_alpha.wgsl", &raw)
+                .and_then(|f| {
+                    ForwardAlphaPass::new(device, &f).map_err(|m| ShaderError {
+                        file: "forward_alpha.wgsl".into(),
+                        line: 1,
+                        column: 1,
+                        message: m,
+                    })
+                }) {
+                Ok(p) => {
+                    self.forward_alpha_pass = p;
+                    self.persistent_errors.remove("builtin:forward_alpha.wgsl");
+                    any_reloaded = true;
+                }
+                Err(e) => {
+                    self.persistent_errors
+                        .insert("builtin:forward_alpha.wgsl".into(), e);
+                }
+            }
+        }
+        if recompile_taa {
+            let s = read_shader(&self.shader_dir, "taa.wgsl", TAA_WGSL_FALLBACK);
+            match validate_wgsl("taa.wgsl", &s, 0).and_then(|_| {
+                TaaPass::new(device, &s).map_err(|m| ShaderError {
+                    file: "taa.wgsl".into(),
+                    line: 1,
+                    column: 1,
+                    message: m,
+                })
+            }) {
+                Ok(p) => {
+                    self.taa_pass = p;
+                    self.persistent_errors.remove("builtin:taa.wgsl");
+                    any_reloaded = true;
+                }
+                Err(e) => {
+                    self.persistent_errors.insert("builtin:taa.wgsl".into(), e);
+                }
             }
         }
 
         // Recompile any custom shaders referenced in the graph or cache that match changed paths
         let mut custom_keys: HashSet<String> = self.custom_passes.keys().cloned().collect();
+        custom_keys.extend(self.failed_custom_shaders.iter().cloned());
         for p in &self.graph.passes {
             if p.kind == "custom_wgsl" {
                 if let Some(ref w) = p.wgsl_path {
@@ -525,20 +685,28 @@ impl RenderGraphExecutor {
         for key in custom_keys {
             let resolved = self.resolve_shader_path(&key);
             let matches = changed_paths.iter().any(|cp| {
+                let cp_name = cp.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 cp == &resolved
                     || cp.file_name() == resolved.file_name()
-                    || key.ends_with(cp.file_name().and_then(|s| s.to_str()).unwrap_or(""))
+                    || (!cp_name.is_empty() && key.ends_with(cp_name))
             });
-            if matches || changed_names.iter().any(|n| n == "common.wgsl") {
+            if matches || common_changed {
+                let err_key = format!("custom:{key}");
                 match self.compile_custom_shader(device, &key) {
-                    Ok(()) => any_reloaded = true,
-                    Err(e) => errors.push(e),
+                    Ok(()) => {
+                        self.persistent_errors.remove(&err_key);
+                        self.failed_custom_shaders.remove(&key);
+                        any_reloaded = true;
+                    }
+                    Err(e) => {
+                        self.persistent_errors.insert(err_key, e);
+                        self.failed_custom_shaders.insert(key);
+                    }
                 }
             }
         }
 
-        self.persistent_errors = errors.clone();
-        (any_reloaded, errors)
+        (any_reloaded, self.current_errors())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -559,6 +727,16 @@ impl RenderGraphExecutor {
 
         if reset_history {
             self.taa_pass.reset_history();
+            scene.reset_history();
+        }
+        let has_shadows = self
+            .graph
+            .passes
+            .iter()
+            .any(|p| p.enabled && p.kind == "shadows");
+        if !has_shadows && (scene.lights_dirty || scene.light_gpu_list.len() != scene.lights.len()) {
+            let unshadowed = ShadowsPass::build_unshadowed_lights(&scene.lights);
+            scene.update_light_buffer(device, queue, unshadowed);
         }
         let has_taa = self.graph.passes.iter().any(|p| p.enabled && p.kind == "taa");
         let jitter = self.taa_pass.next_jitter_ndc(w, h, has_taa);
@@ -578,7 +756,7 @@ impl RenderGraphExecutor {
         }
         self.pool.ensure(device, w, h, &self.graph);
 
-        // Ensure any custom shaders in the graph are compiled before taking immutable borrows
+        // Ensure any custom shaders in the graph are compiled once before taking immutable borrows
         let custom_paths: Vec<String> = self
             .graph
             .passes
@@ -587,9 +765,18 @@ impl RenderGraphExecutor {
             .filter_map(|p| p.wgsl_path.clone())
             .collect();
         for wgsl_rel in custom_paths {
-            if !self.custom_passes.contains_key(&wgsl_rel) {
-                if let Err(err) = self.compile_custom_shader(device, &wgsl_rel) {
-                    self.persistent_errors.push(err);
+            if !self.custom_passes.contains_key(&wgsl_rel)
+                && !self.failed_custom_shaders.contains(&wgsl_rel)
+            {
+                let err_key = format!("custom:{wgsl_rel}");
+                match self.compile_custom_shader(device, &wgsl_rel) {
+                    Ok(()) => {
+                        self.persistent_errors.remove(&err_key);
+                    }
+                    Err(err) => {
+                        self.persistent_errors.insert(err_key, err);
+                        self.failed_custom_shaders.insert(wgsl_rel);
+                    }
                 }
             }
         }
@@ -625,8 +812,18 @@ impl RenderGraphExecutor {
                         .get("shadow_mask")
                         .map(|s| s.as_str())
                         .unwrap_or("shadow_mask");
-                    let lit_view = &self.pool.textures[lit_name].view;
-                    let mask_view = &self.pool.textures[mask_name].view;
+                    let lit_view = &self
+                        .pool
+                        .textures
+                        .get(lit_name)
+                        .ok_or_else(|| format!("Missing render target '{lit_name}'"))?
+                        .view;
+                    let mask_view = &self
+                        .pool
+                        .textures
+                        .get(mask_name)
+                        .ok_or_else(|| format!("Missing render target '{mask_name}'"))?
+                        .view;
                     self.lighting_pass.execute(
                         device,
                         queue,
@@ -656,8 +853,18 @@ impl RenderGraphExecutor {
                         .map(|s| s.as_str())
                         .unwrap_or("edges");
                     let in_view = resolve_view_from(&self.pool, gbuf, in_name);
-                    let out_view = &self.pool.textures[out_name].view;
-                    let edges_view = &self.pool.textures[edges_name].view;
+                    let out_view = &self
+                        .pool
+                        .textures
+                        .get(out_name)
+                        .ok_or_else(|| format!("Missing render target '{out_name}'"))?
+                        .view;
+                    let edges_view = &self
+                        .pool
+                        .textures
+                        .get(edges_name)
+                        .ok_or_else(|| format!("Missing render target '{edges_name}'"))?
+                        .view;
                     self.edge_pass.execute(
                         device,
                         queue,
@@ -693,7 +900,12 @@ impl RenderGraphExecutor {
                         .get(mask_name)
                         .map(|t| &t.view)
                         .unwrap_or(&gbuf.albedo_view);
-                    let out_view = &self.pool.textures[out_name].view;
+                    let out_view = &self
+                        .pool
+                        .textures
+                        .get(out_name)
+                        .ok_or_else(|| format!("Missing render target '{out_name}'"))?
+                        .view;
                     self.stylize_pass.execute(
                         device,
                         queue,
@@ -707,16 +919,31 @@ impl RenderGraphExecutor {
                     );
                 }
                 "forward_alpha" => {
-                    let target_name = p
+                    let in_name = p
+                        .inputs
+                        .get("color")
+                        .or_else(|| p.outputs.get("color"))
+                        .map(|s| s.as_str())
+                        .unwrap_or("outlined");
+                    let out_name = p
                         .outputs
                         .get("color")
                         .or_else(|| p.inputs.get("color"))
                         .map(|s| s.as_str())
                         .unwrap_or("outlined");
-                    if let Some(t) = self.pool.textures.get(target_name) {
-                        self.forward_alpha_pass
-                            .execute(device, &mut encoder, scene, gbuf, &t.view);
+                    let out_view = &self
+                        .pool
+                        .textures
+                        .get(out_name)
+                        .ok_or_else(|| format!("Missing render target '{out_name}'"))?
+                        .view;
+                    if in_name != out_name {
+                        let in_view = resolve_view_from(&self.pool, gbuf, in_name);
+                        self.blit_pass
+                            .encode_copy_to_rgba16f(device, &mut encoder, in_view, out_view);
                     }
+                    self.forward_alpha_pass
+                        .execute(device, &mut encoder, scene, gbuf, out_view);
                 }
                 "taa" => {
                     let in_name = p
@@ -730,7 +957,11 @@ impl RenderGraphExecutor {
                         .map(|s| s.as_str())
                         .unwrap_or(&self.graph.final_output);
                     let in_view = resolve_view_from(&self.pool, gbuf, in_name);
-                    let out_t = &self.pool.textures[out_name];
+                    let out_t = self
+                        .pool
+                        .textures
+                        .get(out_name)
+                        .ok_or_else(|| format!("Missing render target '{out_name}'"))?;
                     self.taa_pass.execute(
                         device,
                         queue,
@@ -756,7 +987,12 @@ impl RenderGraphExecutor {
                         .map(|s| s.as_str())
                         .unwrap_or("final");
                     let in_view = resolve_view_from(&self.pool, gbuf, in_name);
-                    let out_view = &self.pool.textures[out_name].view;
+                    let out_view = &self
+                        .pool
+                        .textures
+                        .get(out_name)
+                        .ok_or_else(|| format!("Missing render target '{out_name}'"))?
+                        .view;
                     if let Some(ref wgsl_rel) = p.wgsl_path {
                         if let Some(cpass) = self.custom_passes.get(wgsl_rel) {
                             cpass.execute(
@@ -770,32 +1006,13 @@ impl RenderGraphExecutor {
                                 &p.params,
                             );
                         } else {
-                            // Safe passthrough copy on compile failure so graph remains intact
-                            encoder.copy_texture_to_texture(
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: self
-                                        .pool
-                                        .textures
-                                        .get(in_name)
-                                        .map(|t| &t.texture)
-                                        .unwrap_or(&gbuf.albedo),
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d::ZERO,
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: &self.pool.textures[out_name].texture,
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d::ZERO,
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                wgpu::Extent3d {
-                                    width: w,
-                                    height: h,
-                                    depth_or_array_layers: 1,
-                                },
-                            );
+                            // Safe format-converting passthrough on compile failure so graph remains intact.
+                            self.blit_pass
+                                .encode_copy_to_rgba16f(device, &mut encoder, in_view, out_view);
                         }
+                    } else {
+                        self.blit_pass
+                            .encode_copy_to_rgba16f(device, &mut encoder, in_view, out_view);
                     }
                 }
                 _ => {}
@@ -835,6 +1052,7 @@ impl RenderGraphExecutor {
             let (color_view, depth_view, mode, srgb_flag) = match res_name {
                 "g_depth" => (None, Some(&gbuf.depth_view), 2u32, false),
                 "g_normal" => (Some(&gbuf.normal_view), None, 1u32, false),
+                "g_motion" => (Some(&gbuf.motion_view), None, 0u32, false),
                 "g_albedo" => (Some(&gbuf.albedo_view), None, 0u32, to_srgb),
                 other => {
                     let v = self
@@ -865,7 +1083,7 @@ impl RenderGraphExecutor {
             results.push((aov_name, scratch_pixels.clone()));
         }
 
-        scene.camera.advance_history();
+        scene.advance_history();
         Ok(results)
     }
 

@@ -133,9 +133,22 @@ def packb(obj: Any) -> bytes:
     return bytes(out)
 
 
-def _decode_at(buf: memoryview, pos: int) -> tuple[Any, int]:
-    if pos >= len(buf):
+def _need(buf: memoryview, pos: int, n: int) -> None:
+    if n < 0 or pos + n > len(buf):
         raise MsgPackError("Unexpected EOF in MessagePack stream")
+
+
+def _decode_str_bytes(buf: memoryview, pos: int, n: int) -> tuple[str, int]:
+    _need(buf, pos, n)
+    end = pos + n
+    try:
+        return bytes(buf[pos:end]).decode("utf-8"), end
+    except UnicodeDecodeError as exc:
+        raise MsgPackError(f"Invalid UTF-8 in MessagePack string: {exc}") from exc
+
+
+def _decode_at(buf: memoryview, pos: int) -> tuple[Any, int]:
+    _need(buf, pos, 1)
     b = buf[pos]
     pos += 1
 
@@ -148,11 +161,7 @@ def _decode_at(buf: memoryview, pos: int) -> tuple[Any, int]:
     if (b & 0xF0) == 0x90:
         return _decode_array(buf, pos, b & 0x0F)
     if (b & 0xE0) == 0xA0:
-        n = b & 0x1F
-        end = pos + n
-        if end > len(buf):
-            raise MsgPackError("Truncated fixstr")
-        return bytes(buf[pos:end]).decode("utf-8"), end
+        return _decode_str_bytes(buf, pos, b & 0x1F)
 
     if b == 0xC0:
         return None, pos
@@ -161,68 +170,91 @@ def _decode_at(buf: memoryview, pos: int) -> tuple[Any, int]:
     if b == 0xC3:
         return True, pos
     if b == 0xC4:
+        _need(buf, pos, 1)
         n = buf[pos]
         pos += 1
+        _need(buf, pos, n)
         return bytes(buf[pos:pos + n]), pos + n
     if b == 0xC5:
+        _need(buf, pos, 2)
         (n,) = struct.unpack_from(">H", buf, pos)
         pos += 2
+        _need(buf, pos, n)
         return bytes(buf[pos:pos + n]), pos + n
     if b == 0xC6:
+        _need(buf, pos, 4)
         (n,) = struct.unpack_from(">I", buf, pos)
         pos += 4
+        _need(buf, pos, n)
         return bytes(buf[pos:pos + n]), pos + n
     if b == 0xCA:
+        _need(buf, pos, 4)
         (v,) = struct.unpack_from(">f", buf, pos)
         return v, pos + 4
     if b == 0xCB:
+        _need(buf, pos, 8)
         (v,) = struct.unpack_from(">d", buf, pos)
         return v, pos + 8
     if b == 0xCC:
+        _need(buf, pos, 1)
         return buf[pos], pos + 1
     if b == 0xCD:
+        _need(buf, pos, 2)
         (v,) = struct.unpack_from(">H", buf, pos)
         return v, pos + 2
     if b == 0xCE:
+        _need(buf, pos, 4)
         (v,) = struct.unpack_from(">I", buf, pos)
         return v, pos + 4
     if b == 0xCF:
+        _need(buf, pos, 8)
         (v,) = struct.unpack_from(">Q", buf, pos)
         return v, pos + 8
     if b == 0xD0:
+        _need(buf, pos, 1)
         (v,) = struct.unpack_from(">b", buf, pos)
         return v, pos + 1
     if b == 0xD1:
+        _need(buf, pos, 2)
         (v,) = struct.unpack_from(">h", buf, pos)
         return v, pos + 2
     if b == 0xD2:
+        _need(buf, pos, 4)
         (v,) = struct.unpack_from(">i", buf, pos)
         return v, pos + 4
     if b == 0xD3:
+        _need(buf, pos, 8)
         (v,) = struct.unpack_from(">q", buf, pos)
         return v, pos + 8
     if b == 0xD9:
+        _need(buf, pos, 1)
         n = buf[pos]
         pos += 1
-        return bytes(buf[pos:pos + n]).decode("utf-8"), pos + n
+        return _decode_str_bytes(buf, pos, n)
     if b == 0xDA:
+        _need(buf, pos, 2)
         (n,) = struct.unpack_from(">H", buf, pos)
         pos += 2
-        return bytes(buf[pos:pos + n]).decode("utf-8"), pos + n
+        return _decode_str_bytes(buf, pos, n)
     if b == 0xDB:
+        _need(buf, pos, 4)
         (n,) = struct.unpack_from(">I", buf, pos)
         pos += 4
-        return bytes(buf[pos:pos + n]).decode("utf-8"), pos + n
+        return _decode_str_bytes(buf, pos, n)
     if b == 0xDC:
+        _need(buf, pos, 2)
         (n,) = struct.unpack_from(">H", buf, pos)
         return _decode_array(buf, pos + 2, n)
     if b == 0xDD:
+        _need(buf, pos, 4)
         (n,) = struct.unpack_from(">I", buf, pos)
         return _decode_array(buf, pos + 4, n)
     if b == 0xDE:
+        _need(buf, pos, 2)
         (n,) = struct.unpack_from(">H", buf, pos)
         return _decode_map(buf, pos + 2, n)
     if b == 0xDF:
+        _need(buf, pos, 4)
         (n,) = struct.unpack_from(">I", buf, pos)
         return _decode_map(buf, pos + 4, n)
 

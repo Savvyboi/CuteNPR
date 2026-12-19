@@ -56,6 +56,7 @@ impl Default for CameraState {
 }
 
 impl CameraState {
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         view_mat4: [f32; 16],
@@ -82,11 +83,19 @@ impl CameraState {
         let proj = jitter_mat * unjittered_proj;
         let view_proj = proj * self.view;
         let unjittered_view_proj = unjittered_proj * self.view;
-        let inv_proj = proj.inverse();
+        let inv_proj = if proj.determinant().abs() > 1e-12 {
+            proj.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
         let prev_view_proj = self
             .prev_unjittered_view_proj
             .unwrap_or(unjittered_view_proj);
-        let cam_world = self.view.inverse();
+        let cam_world = if self.view.determinant().abs() > 1e-12 {
+            self.view.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
         let pos = cam_world.col(3);
 
         CameraUniform {

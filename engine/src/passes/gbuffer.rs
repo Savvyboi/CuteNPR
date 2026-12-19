@@ -10,6 +10,7 @@ pub struct GBufferPass {
 }
 
 pub struct GBufferTargets {
+    #[allow(dead_code)]
     pub albedo: wgpu::Texture,
     pub albedo_view: wgpu::TextureView,
     #[allow(dead_code)]
@@ -229,7 +230,11 @@ impl GBufferPass {
             if mesh.index_count == 0 {
                 continue;
             }
-            let normal_mat = inst.model.inverse().transpose();
+            let normal_mat = if inst.model.determinant().abs() > 1e-12 {
+                inst.model.inverse().transpose()
+            } else {
+                glam::Mat4::IDENTITY
+            };
             instance_data.push(InstanceUniform {
                 model: inst.model.to_cols_array_2d(),
                 prev_model: inst.prev_model.to_cols_array_2d(),

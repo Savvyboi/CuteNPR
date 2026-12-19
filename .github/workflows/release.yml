@@ -87,15 +87,14 @@ jobs:
 
       - name: Build per-platform extension packages
         run: |
-          cp -r engine/shaders addon/shaders
+          rm -rf addon/shaders && cp -r engine/shaders addon/shaders
           mkdir -p dist
           for plat in windows-x64 linux-x64 macos-arm64 macos-x64; do
             rm -f addon/bin/cutenpr-engine addon/bin/cutenpr-engine.exe
             cp staged_bins/engine-${plat}/* addon/bin/
             chmod +x addon/bin/cutenpr-engine* || true
             /tmp/blender/blender --factory-startup --command extension validate addon
-            /tmp/blender/blender --factory-startup --command extension build --source-dir addon --output-dir dist
-            mv dist/cute_npr-*.zip dist/cute_npr-${plat}.zip
+            /tmp/blender/blender --factory-startup --command extension build --source-dir addon --output-filepath dist/cute_npr-${plat}.zip
           done
 
       - name: Run software-adapter visual tests on Linux Lavapipe

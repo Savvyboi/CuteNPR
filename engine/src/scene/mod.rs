@@ -70,6 +70,8 @@ pub struct MaterialGpu {
     pub npr_params: [f32; 4],
     /// cel_bands (f32), cel_smoothness, alpha_mode (0=opaque,1=clip,2=blend), has_texture (0/1)
     pub flags: [f32; 4],
+    /// use_override (0/1), reserved...
+    pub override_flags: [f32; 4],
 }
 
 impl Default for MaterialGpu {
@@ -89,6 +91,7 @@ impl Default for MaterialGpu {
                 ramp.specular_intensity,
             ],
             flags: [ramp.cel_bands as f32, ramp.cel_smoothness, 0.0, 0.0],
+            override_flags: [0.0; 4],
         }
     }
 }
@@ -253,6 +256,7 @@ impl SceneState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_mesh(
         &mut self,
         device: &wgpu::Device,
@@ -269,10 +273,10 @@ impl SceneState {
             }
         }
 
-        if positions_f32.len() % 12 != 0
-            || normals_f32.len() % 12 != 0
-            || uvs_f32.len() % 8 != 0
-            || indices_u32.len() % 4 != 0
+        if !positions_f32.len().is_multiple_of(12)
+            || !normals_f32.len().is_multiple_of(12)
+            || !uvs_f32.len().is_multiple_of(8)
+            || !indices_u32.len().is_multiple_of(4)
         {
             return Err("Mesh buffer byte length misaligned".to_string());
         }
@@ -357,9 +361,13 @@ impl SceneState {
                 bounds_max: bmax,
             },
         );
+        if self.instances.iter().any(|inst| inst.mesh_id == mesh_id) {
+            self.recompute_bounds();
+        }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_texture(
         &mut self,
         device: &wgpu::Device,
@@ -471,6 +479,7 @@ impl SceneState {
                 mode_f,
                 has_tex,
             ],
+            override_flags: [if ramp_params.use_override { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
         };
         self.materials.insert(
             material_id,
@@ -487,8 +496,6 @@ impl SceneState {
     pub fn set_instances(&mut self, instances: Vec<InstanceData>) {
         let mut next = Vec::with_capacity(instances.len());
         let mut new_prev = HashMap::with_capacity(instances.len());
-        let mut smin = [f32::INFINITY; 3];
-        let mut smax = [f32::NEG_INFINITY; 3];
 
         for inst in instances {
             let model = Mat4::from_cols_array(&inst.transform_mat4);
@@ -499,13 +506,31 @@ impl SceneState {
                 .unwrap_or(model);
             new_prev.insert(inst.obj_id, model);
 
+            next.push(SceneInstance {
+                obj_id: inst.obj_id,
+                mesh_id: inst.mesh_id,
+                material_id: inst.material_id,
+                model,
+                prev_model,
+            });
+        }
+
+        self.prev_transforms = new_prev;
+        self.instances = next;
+        self.recompute_bounds();
+    }
+
+    pub fn recompute_bounds(&mut self) {
+        let mut smin = [f32::INFINITY; 3];
+        let mut smax = [f32::NEG_INFINITY; 3];
+        for inst in &self.instances {
             if let Some(mesh) = self.meshes.get(&inst.mesh_id) {
                 let mn = glam::Vec3::from_array(mesh.bounds_min);
                 let mx = glam::Vec3::from_array(mesh.bounds_max);
                 for &x in &[mn.x, mx.x] {
                     for &y in &[mn.y, mx.y] {
                         for &z in &[mn.z, mx.z] {
-                            let wp = model.transform_point3(glam::Vec3::new(x, y, z));
+                            let wp = inst.model.transform_point3(glam::Vec3::new(x, y, z));
                             smin[0] = smin[0].min(wp.x);
                             smin[1] = smin[1].min(wp.y);
                             smin[2] = smin[2].min(wp.z);
@@ -516,22 +541,27 @@ impl SceneState {
                     }
                 }
             }
-
-            next.push(SceneInstance {
-                obj_id: inst.obj_id,
-                mesh_id: inst.mesh_id,
-                material_id: inst.material_id,
-                model,
-                prev_model,
-            });
         }
-
         if smin[0].is_finite() {
             self.scene_bounds_min = smin;
             self.scene_bounds_max = smax;
         }
-        self.prev_transforms = new_prev;
-        self.instances = next;
+    }
+
+    pub fn advance_history(&mut self) {
+        self.camera.advance_history();
+        for inst in &mut self.instances {
+            inst.prev_model = inst.model;
+            self.prev_transforms.insert(inst.obj_id, inst.model);
+        }
+    }
+
+    pub fn reset_history(&mut self) {
+        self.camera.prev_unjittered_view_proj = None;
+        for inst in &mut self.instances {
+            inst.prev_model = inst.model;
+            self.prev_transforms.insert(inst.obj_id, inst.model);
+        }
     }
 
     pub fn set_lights(&mut self, lights: Vec<LightData>) {
@@ -643,5 +673,21 @@ pub fn hash_light_group(name: &str) -> u32 {
         h ^= *b as u32;
         h = h.wrapping_mul(16777619);
     }
-    h.max(1)
+    // Fold into 24 bits so the hash roundtrips losslessly through f32 in LightGpu.extra[3].
+    ((h ^ (h >> 24)) & 0x00FF_FFFF).max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hash_light_group_lossless_f32_roundtrip() {
+        assert_eq!(hash_light_group(""), 0);
+        for name in ["KeyGroup", "RimGroup", "FillLight", "A"] {
+            let h = hash_light_group(name);
+            assert!(h > 0 && h <= 0x00FF_FFFF);
+            assert_eq!((h as f32) as u32, h, "Lossy f32 roundtrip for '{name}'");
+        }
+    }
 }

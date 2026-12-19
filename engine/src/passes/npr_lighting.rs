@@ -1,5 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use serde_json::Value;
+use wgpu::util::DeviceExt;
 
 use crate::passes::gbuffer::GBufferTargets;
 use crate::passes::shadows::ShadowsPass;
@@ -23,7 +24,6 @@ pub struct LightingParamsUniform {
 pub struct NprLightingPass {
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
-    uniform_buf: wgpu::Buffer,
 }
 
 impl NprLightingPass {
@@ -174,25 +174,14 @@ impl NprLightingPass {
             cache: None,
         });
 
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("npr_lighting_uniform"),
-            size: std::mem::size_of::<LightingParamsUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        Ok(Self {
-            pipeline,
-            bgl,
-            uniform_buf,
-        })
+        Ok(Self { pipeline, bgl })
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn execute(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         scene: &SceneState,
         gbuf: &GBufferTargets,
@@ -240,7 +229,11 @@ impl NprLightingPass {
             cast_shadow_strength: cast_strength,
             _pad: 0.0,
         };
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("npr_lighting_uniform"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
 
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("npr_lighting_bg"),
@@ -260,7 +253,7 @@ impl NprLightingPass {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: self.uniform_buf.as_entire_binding(),
+                    resource: uniform_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,

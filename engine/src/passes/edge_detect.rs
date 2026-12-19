@@ -1,5 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use serde_json::Value;
+use wgpu::util::DeviceExt;
 
 use crate::passes::gbuffer::GBufferTargets;
 use crate::passes::npr_lighting::json_vec4;
@@ -18,7 +19,6 @@ struct EdgeParamsUniform {
 pub struct EdgeDetectPass {
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
-    uniform_buf: wgpu::Buffer,
 }
 
 impl EdgeDetectPass {
@@ -91,6 +91,16 @@ impl EdgeDetectPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -133,25 +143,14 @@ impl EdgeDetectPass {
             cache: None,
         });
 
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("edge_detect_uniform"),
-            size: std::mem::size_of::<EdgeParamsUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        Ok(Self {
-            pipeline,
-            bgl,
-            uniform_buf,
-        })
+        Ok(Self { pipeline, bgl })
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn execute(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         scene: &SceneState,
         gbuf: &GBufferTargets,
@@ -179,7 +178,11 @@ impl EdgeDetectPass {
                 .unwrap_or(0.95) as f32,
             outline_color: json_vec4(params_json.get("outline_color"), [0.05, 0.04, 0.08, 0.92]),
         };
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("edge_detect_uniform"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
 
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("edge_detect_bg"),
@@ -191,7 +194,7 @@ impl EdgeDetectPass {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: self.uniform_buf.as_entire_binding(),
+                    resource: uniform_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -208,6 +211,10 @@ impl EdgeDetectPass {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(&gbuf.depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: scene.material_buffer.as_entire_binding(),
                 },
             ],
         });

@@ -14,6 +14,7 @@ struct EdgeParams {
 @group(0) @binding(3) var g_normal: texture_2d<f32>;
 @group(0) @binding(4) var g_ids: texture_2d<u32>;
 @group(0) @binding(5) var g_depth: texture_depth_2d;
+@group(0) @binding(6) var<storage, read> materials: array<MaterialGpu>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -94,7 +95,23 @@ fn fs_main(in: VsOut) -> EdgeOut {
     let n_mask = smoothstep(params.normal_threshold, params.normal_threshold * 1.8, edge_n);
     let edge = clamp(max(max(d_mask, n_mask), id_diff), 0.0, 1.0);
 
-    let out_rgb = mix(base.rgb, params.outline_color.rgb, edge * params.outline_color.a);
+    var sample_id = id_c;
+    if sample_id.x == 0u {
+        if id_r.x != 0u {
+            sample_id = id_r;
+        } else {
+            sample_id = id_b;
+        }
+    }
+    var outline_col = params.outline_color;
+    if sample_id.x != 0u {
+        let mat = materials[min(sample_id.y, arrayLength(&materials) - 1u)];
+        if mat.override_flags.x > 0.5 {
+            outline_col = mat.outline_color;
+        }
+    }
+
+    let out_rgb = mix(base.rgb, outline_col.rgb, edge * outline_col.a);
 
     var out: EdgeOut;
     out.color = vec4<f32>(out_rgb, base.a);

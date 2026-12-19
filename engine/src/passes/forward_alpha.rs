@@ -138,10 +138,17 @@ impl ForwardAlphaPass {
             if scene.material_alpha_mode(inst.material_id) != AlphaMode::Blend {
                 continue;
             }
-            if !scene.meshes.contains_key(&inst.mesh_id) {
+            let Some(mesh) = scene.meshes.get(&inst.mesh_id) else {
+                continue;
+            };
+            if mesh.index_count == 0 {
                 continue;
             }
-            let view_pos = scene.camera.view * inst.model.col(3);
+            let local_center = (glam::Vec3::from_array(mesh.bounds_min)
+                + glam::Vec3::from_array(mesh.bounds_max))
+                * 0.5;
+            let world_center = inst.model.transform_point3(local_center);
+            let view_pos = scene.camera.view.transform_point3(world_center);
             blend_items.push((view_pos.z, idx));
         }
 
@@ -156,7 +163,11 @@ impl ForwardAlphaPass {
         let mut draw_calls: Vec<(u64, wgpu::BindGroup)> = Vec::with_capacity(blend_items.len());
         for (_, idx) in blend_items {
             let inst = &scene.instances[idx];
-            let normal_mat = inst.model.inverse().transpose();
+            let normal_mat = if inst.model.determinant().abs() > 1e-12 {
+                inst.model.inverse().transpose()
+            } else {
+                glam::Mat4::IDENTITY
+            };
             instance_data.push(InstanceUniform {
                 model: inst.model.to_cols_array_2d(),
                 prev_model: inst.prev_model.to_cols_array_2d(),

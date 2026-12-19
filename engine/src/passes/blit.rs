@@ -1,4 +1,5 @@
 use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
 
 use crate::ipc::PixelFormat;
 
@@ -89,6 +90,7 @@ pub struct BlitParams {
 pub struct BlitPass {
     bgl: wgpu::BindGroupLayout,
     pipeline_rgba8: wgpu::RenderPipeline,
+    pipeline_rgba16f: wgpu::RenderPipeline,
     pipeline_rgba32f: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
     dummy_color: wgpu::TextureView,
@@ -173,6 +175,7 @@ impl BlitPass {
         };
 
         let pipeline_rgba8 = make_pipe(wgpu::TextureFormat::Rgba8Unorm, "blit_rgba8");
+        let pipeline_rgba16f = make_pipe(wgpu::TextureFormat::Rgba16Float, "blit_rgba16f");
         let pipeline_rgba32f = make_pipe(wgpu::TextureFormat::Rgba32Float, "blit_rgba32f");
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -217,11 +220,68 @@ impl BlitPass {
         Self {
             bgl,
             pipeline_rgba8,
+            pipeline_rgba16f,
             pipeline_rgba32f,
             uniform_buf,
             dummy_color,
             dummy_depth,
         }
+    }
+
+    pub fn encode_copy_to_rgba16f(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        dst_view: &wgpu::TextureView,
+    ) {
+        let params = BlitParams {
+            mode: 0,
+            to_srgb: 0,
+            near: 0.1,
+            far: 100.0,
+            inv_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        };
+        let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("blit_copy16f_uniform"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("blit_copy16f_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.dummy_depth),
+                },
+            ],
+        });
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("blit_copy16f_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        rpass.set_pipeline(&self.pipeline_rgba16f);
+        rpass.set_bind_group(0, &bg, &[]);
+        rpass.draw(0..3, 0..1);
     }
 
     #[allow(clippy::too_many_arguments)]

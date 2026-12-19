@@ -15,12 +15,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let view_pos = reconstruct_view_pos(in.uv, rev_z, cam.inv_proj);
-    let view_n = normalize(textureLoad(g_normal, coord, 0).xyz);
+    let view_n = safe_normalize(textureLoad(g_normal, coord, 0).xyz, vec3<f32>(0.0, 0.0, 1.0));
     let inv_view = transpose(mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz));
     let world_pos = cam.camera_pos.xyz + inv_view * view_pos;
-    let world_n = normalize(inv_view * view_n);
+    let world_n = safe_normalize(inv_view * view_n, vec3<f32>(0.0, 0.0, 1.0));
 
-    let v = normalize(-view_pos);
+    let v = view_dir_from_pos(view_pos, cam.near_far_ortho_jitter.z);
     let fresnel = 1.0 - max(dot(view_n, v), 0.0);
     let rim = smoothstep(params.rim_threshold - 0.04, params.rim_threshold + 0.04, fresnel);
 

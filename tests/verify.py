@@ -263,7 +263,7 @@ addon.unregister()
     print("[PASS] Phase 1 G-Buffer verification passed!")
 
 
-def verify_phase2() -> None:
+def verify_phase2(update_golden: bool = False) -> None:
     out_dir = REPO_ROOT / "tests" / "out" / "phase2"
     golden_dir = REPO_ROOT / "tests" / "golden"
     golden_dir.mkdir(parents=True, exist_ok=True)
@@ -273,7 +273,15 @@ def verify_phase2() -> None:
         out_png = out_dir / f"suzanne_{preset}.png"
         imgs[preset] = render_scene_preset("suzanne", preset, out_png)
         assert imgs[preset][..., :3].std() > 12.0, f"{preset} render looks blank"
-        shutil.copyfile(out_png, golden_dir / f"suzanne_{preset}.png")
+        golden_png = golden_dir / f"suzanne_{preset}.png"
+        if update_golden or not golden_png.is_file():
+            shutil.copyfile(out_png, golden_png)
+            print(f"[Phase2] Updated golden {golden_png.name}")
+        else:
+            g_img = read_png_rgba(golden_png)
+            g_ssim = compute_ssim(imgs[preset], g_img)
+            print(f"[Phase2] Golden SSIM {preset}: {g_ssim:.5f}")
+            assert g_ssim > 0.98, f"Golden regression for {preset}: SSIM={g_ssim:.5f}"
 
     # Determinism check
     anime_2 = render_scene_preset("suzanne", "anime", out_dir / "suzanne_anime_2.png")
@@ -605,35 +613,46 @@ sys.path.insert(0, {repr(str(REPO_ROOT))})
 import addon
 from addon.daemon import get_daemon
 
-class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-    _fields_ = [
-        ("cb", ctypes.wintypes.DWORD),
-        ("PageFaultCount", ctypes.wintypes.DWORD),
-        ("PeakWorkingSetSize", ctypes.c_size_t),
-        ("WorkingSetSize", ctypes.c_size_t),
-        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-        ("PagefileUsage", ctypes.c_size_t),
-        ("PeakPagefileUsage", ctypes.c_size_t),
-    ]
+if sys.platform == "win32":
+    class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.wintypes.DWORD),
+            ("PageFaultCount", ctypes.wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
 
-psapi = ctypes.WinDLL("psapi")
-kernel32 = ctypes.WinDLL("kernel32")
+    psapi = ctypes.WinDLL("psapi")
+    kernel32 = ctypes.WinDLL("kernel32")
 
-def get_rss_mb(pid):
-    h = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
-    if not h:
+    def get_rss_mb(pid):
+        h = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
+        if not h:
+            return 0.0
+        try:
+            pmc = PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                return pmc.WorkingSetSize / (1024.0 * 1024.0)
+            return 0.0
+        finally:
+            kernel32.CloseHandle(h)
+else:
+    def get_rss_mb(pid):
+        try:
+            with open(f"/proc/{{pid}}/status", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        return float(line.split()[1]) / 1024.0
+        except OSError:
+            pass
         return 0.0
-    try:
-        pmc = PROCESS_MEMORY_COUNTERS()
-        pmc.cb = ctypes.sizeof(pmc)
-        if psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
-            return pmc.WorkingSetSize / (1024.0 * 1024.0)
-        return 0.0
-    finally:
-        kernel32.CloseHandle(h)
 
 addon.register()
 scene = bpy.context.scene
@@ -693,6 +712,7 @@ def main() -> None:
     parser.add_argument("--preset", default="anime")
     parser.add_argument("--verify-gbuffer", action="store_true")
     parser.add_argument("--verify-phase2", action="store_true")
+    parser.add_argument("--update-golden", action="store_true")
     parser.add_argument("--verify-phase3", action="store_true")
     parser.add_argument("--orbit-120", action="store_true")
     args = parser.parse_args()
@@ -701,7 +721,7 @@ def main() -> None:
         verify_gbuffer_suzanne()
         return
     if args.verify_phase2:
-        verify_phase2()
+        verify_phase2(update_golden=args.update_golden)
         return
     if args.verify_phase3:
         verify_phase3()

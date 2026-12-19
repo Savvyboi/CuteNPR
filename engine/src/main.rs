@@ -148,35 +148,42 @@ fn handle_message(
             shm_name,
             pixel_format,
             max_aovs,
-        } => match SharedPixelBuffer::open(&shm_name, width, height, pixel_format, max_aovs) {
-            Ok(shm) => {
-                session.width = width.max(1);
-                session.height = height.max(1);
-                session.pixel_format = pixel_format;
-                session.max_aovs = max_aovs.max(1);
-                let byte_size = SharedPixelBuffer::image_byte_size(
-                    session.width,
-                    session.height,
-                    pixel_format,
-                );
-                session.scratch_pixels.resize(byte_size, 0);
-                session.shm = Some(shm);
-                (
+        } => {
+            let width = width.max(1);
+            let height = height.max(1);
+            let max_aovs = max_aovs.max(1);
+            match SharedPixelBuffer::open(&shm_name, width, height, pixel_format, max_aovs) {
+                Ok(shm) => {
+                    session.width = width;
+                    session.height = height;
+                    session.pixel_format = pixel_format;
+                    session.max_aovs = max_aovs;
+                    let byte_size = SharedPixelBuffer::image_byte_size(
+                        session.width,
+                        session.height,
+                        pixel_format,
+                    );
+                    session.scratch_pixels.resize(byte_size, 0);
+                    session.shm = Some(shm);
+                    rt.executor.taa_pass.reset_history();
+                    rt.scene.reset_history();
+                    (
+                        ServerMessage::Ack {
+                            ok: true,
+                            message: format!("Session initialized {width}x{height} ({pixel_format:?})"),
+                        },
+                        false,
+                    )
+                }
+                Err(e) => (
                     ServerMessage::Ack {
-                        ok: true,
-                        message: format!("Session initialized {width}x{height} ({pixel_format:?})"),
+                        ok: false,
+                        message: e,
                     },
                     false,
-                )
+                ),
             }
-            Err(e) => (
-                ServerMessage::Ack {
-                    ok: false,
-                    message: e,
-                },
-                false,
-            ),
-        },
+        }
         ClientMessage::UpdateMesh {
             mesh_id,
             geometry_hash,
@@ -479,6 +486,17 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    #[cfg(not(target_os = "windows"))]
+    struct SocketCleanup(String);
+    #[cfg(not(target_os = "windows"))]
+    impl Drop for SocketCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _sock_cleanup = SocketCleanup(format!("/tmp/{ipc_name}.sock"));
 
     println!("READY");
     let _ = std::io::stdout().flush();

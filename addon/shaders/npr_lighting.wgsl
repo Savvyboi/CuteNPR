@@ -94,20 +94,23 @@ fn fs_main(in: VsOut) -> LightOut {
 
     let albedo = textureLoad(g_albedo, coord, 0).rgb;
     let normal_curv = textureLoad(g_normal, coord, 0);
-    let view_n = normalize(normal_curv.xyz);
+    let view_n = safe_normalize(normal_curv.xyz, vec3<f32>(0.0, 0.0, 1.0));
     let ids = textureLoad(g_ids, coord, 0);
 
     let view_pos = reconstruct_view_pos(in.uv, rev_z, cam.inv_proj);
     let inv_view = transpose(mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz));
     let cam_world_pos = cam.camera_pos.xyz;
-    let world_n = normalize(inv_view * view_n);
-    let view_dir = normalize(-view_pos);
+    let world_n = safe_normalize(inv_view * view_n, vec3<f32>(0.0, 0.0, 1.0));
+    let view_dir = view_dir_from_pos(view_pos, cam.near_far_ortho_jitter.z);
     let world_pos = cam_world_pos + inv_view * view_pos;
 
     let mat_idx = min(ids.y, arrayLength(&materials) - 1u);
     let mat = materials[mat_idx];
-    let bands = select(mat.flags.x, params.cel_bands_override, params.cel_bands_override > 0.5);
-    let smooth_w = select(mat.flags.y, params.cel_smoothness_override, params.cel_smoothness_override >= 0.0);
+    let mat_override = mat.override_flags.x > 0.5;
+    let pass_bands = select(mat.flags.x, params.cel_bands_override, params.cel_bands_override > 0.5);
+    let pass_smooth = select(mat.flags.y, params.cel_smoothness_override, params.cel_smoothness_override >= 0.0);
+    let bands = select(pass_bands, mat.flags.x, mat_override);
+    let smooth_w = select(pass_smooth, mat.flags.y, mat_override);
 
     var self_accum = 0.0;
     var cast_accum = 1.0;
@@ -123,28 +126,31 @@ fn fs_main(in: VsOut) -> LightOut {
         }
 
         let kind = u32(l.position_kind.w + 0.5);
-        var l_dir_world = -normalize(l.direction_intensity.xyz);
+        var l_dir_world = -safe_normalize(l.direction_intensity.xyz, vec3<f32>(0.0, 0.0, -1.0));
         var atten = 1.0;
 
-        if kind == 1u || kind == 2u {
+        if kind == 1u || kind == 2u || kind == 3u {
             let to_light = l.position_kind.xyz - world_pos;
             let dist = max(length(to_light), 1e-4);
             l_dir_world = to_light / dist;
             atten = 1.0 / (1.0 + 0.09 * dist + 0.032 * dist * dist);
             if kind == 2u {
-                let spot_fwd = normalize(l.direction_intensity.xyz);
+                let spot_fwd = safe_normalize(l.direction_intensity.xyz, vec3<f32>(0.0, 0.0, -1.0));
                 let cos_a = dot(-l_dir_world, spot_fwd);
                 let half_angle = l.color_spot_size.w * 0.5;
                 let outer_cos = cos(half_angle);
                 let inner_cos = cos(half_angle * (1.0 - clamp(l.extra.x, 0.01, 0.99)));
                 atten = atten * smoothstep(outer_cos, inner_cos, cos_a);
+            } else if kind == 3u {
+                let area_fwd = safe_normalize(l.direction_intensity.xyz, vec3<f32>(0.0, 0.0, -1.0));
+                atten = atten * smoothstep(-0.1, 0.25, dot(-l_dir_world, area_fwd));
             }
         }
 
         let energy_scale = select(
             min(l.direction_intensity.w * 0.24, 1.15),
             min(l.direction_intensity.w * 0.008, 1.10),
-            kind == 1u || kind == 2u
+            kind == 1u || kind == 2u || kind == 3u
         );
         let ndotl = dot(world_n, l_dir_world);
         let self_band = cel_ramp(ndotl, bands, smooth_w);
@@ -159,8 +165,8 @@ fn fs_main(in: VsOut) -> LightOut {
         light_accum = light_accum + lit_col * combined_vis * cast_tint;
 
         // Stylized specular
-        let l_dir_view = normalize((cam.view * vec4<f32>(l_dir_world, 0.0)).xyz);
-        let h_view = normalize(l_dir_view + view_dir);
+        let l_dir_view = safe_normalize((cam.view * vec4<f32>(l_dir_world, 0.0)).xyz, view_dir);
+        let h_view = safe_normalize(l_dir_view + view_dir, view_dir);
         let ndoth = max(dot(view_n, h_view), 0.0);
         let spec_step = smoothstep(
             mat.npr_params.z - 0.02,

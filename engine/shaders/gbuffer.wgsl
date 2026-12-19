@@ -27,7 +27,13 @@ struct MaterialGpu {
     surface_params: vec4<f32>, // roughness, metallic, alpha, alpha_clip_threshold
     npr_params: vec4<f32>,
     flags: vec4<f32>,          // cel_bands, cel_smoothness, alpha_mode, has_texture
+    override_flags: vec4<f32>, // use_override (0/1), reserved...
 };
+
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    return select(fallback, v * inverseSqrt(l2), l2 > 1e-10);
+}
 
 @group(0) @binding(0)
 var<uniform> cam: CameraUniform;
@@ -65,8 +71,8 @@ fn vs_main(in: VsIn, @builtin(instance_index) inst_idx: u32) -> VsOut {
     let world_pos = inst.model * vec4<f32>(in.pos, 1.0);
     let prev_world = inst.prev_model * vec4<f32>(in.pos, 1.0);
 
-    let world_n = normalize((inst.normal_mat * vec4<f32>(in.normal, 0.0)).xyz);
-    let view_n = normalize((cam.view * vec4<f32>(world_n, 0.0)).xyz);
+    let world_n = safe_normalize((inst.normal_mat * vec4<f32>(in.normal, 0.0)).xyz, vec3<f32>(0.0, 0.0, 1.0));
+    let view_n = safe_normalize((cam.view * vec4<f32>(world_n, 0.0)).xyz, vec3<f32>(0.0, 0.0, 1.0));
 
     var out: VsOut;
     out.pos = cam.view_proj * world_pos;
@@ -99,7 +105,7 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
         discard;
     }
 
-    var n = normalize(in.view_normal);
+    var n = safe_normalize(in.view_normal, vec3<f32>(0.0, 0.0, 1.0));
     if !is_front {
         n = -n;
     }
@@ -108,15 +114,19 @@ fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
     let dny = dpdy(n);
     let curvature = clamp(length(dnx) + length(dny), 0.0, 4.0);
 
-    let curr_ndc = in.curr_clip.xy / max(in.curr_clip.w, 1e-6);
-    let prev_ndc = in.prev_clip.xy / max(in.prev_clip.w, 1e-6);
-    let curr_uv = vec2<f32>(curr_ndc.x * 0.5 + 0.5, 0.5 - curr_ndc.y * 0.5);
-    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+    var motion = vec2<f32>(2.0, 2.0);
+    if in.prev_clip.w > 1e-4 && in.curr_clip.w > 1e-4 {
+        let curr_ndc = in.curr_clip.xy / in.curr_clip.w;
+        let prev_ndc = in.prev_clip.xy / in.prev_clip.w;
+        let curr_uv = vec2<f32>(curr_ndc.x * 0.5 + 0.5, 0.5 - curr_ndc.y * 0.5);
+        let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+        motion = curr_uv - prev_uv;
+    }
 
     var out: GBufferOut;
     out.albedo = vec4<f32>(base_rgb, alpha);
     out.normal = vec4<f32>(n, curvature);
     out.ids = vec2<u32>(inst.ids.x, inst.ids.y);
-    out.motion = curr_uv - prev_uv;
+    out.motion = motion;
     return out;
 }

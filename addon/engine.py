@@ -63,7 +63,14 @@ class CuteNPRRenderEngine(bpy.types.RenderEngine):
         super().__init__(*args, **kwargs)
         self._frame_id = 0
         self._gpu_tex: gpu.types.GPUTexture | None = None
-        self._sync = SceneSynchronizer()
+
+    @staticmethod
+    def _get_sync(daemon) -> SceneSynchronizer:
+        sync = getattr(daemon, "_shared_sync", None)
+        if sync is None:
+            sync = SceneSynchronizer()
+            daemon._shared_sync = sync
+        return sync
 
     def update_render_passes(self, scene=None, renderlayer=None):
         if scene is None:
@@ -84,6 +91,8 @@ class CuteNPRRenderEngine(bpy.types.RenderEngine):
             resp = daemon.request({"type": "SetRenderGraph", "graph_json": graph_json})
             if not resp.get("ok", False):
                 daemon.status_banner = f"RenderGraph Error: {resp.get('message')}"
+            elif daemon.status_banner.startswith("RenderGraph Error"):
+                daemon.status_banner = ""
             daemon.last_graph_json = graph_json
         aovs = list(graph.get("aovs", {"Combined": "final"}).keys())
         if "Combined" not in aovs:
@@ -103,39 +112,44 @@ class CuteNPRRenderEngine(bpy.types.RenderEngine):
         reset_hist = (not self.is_animation) or (scene.frame_current == scene.frame_start)
 
         daemon = get_daemon()
+        sync = self._get_sync(daemon)
         for attempt in range(2):
             try:
-                graph = build_active_graph_dict(scene)
-                max_aovs = max(8, len(graph.get("aovs", {})) + 1)
-                daemon.ensure_session(
-                    width, height, pixel_format="rgba32f", max_aovs=max_aovs
-                )
-                requested_aovs = self._ensure_graph_synced(daemon, scene)
-                self._sync.sync(daemon, depsgraph, width, height, region_3d=None)
-                self._frame_id += 1
-                resp = daemon.render_frame(
-                    self._frame_id,
-                    requested_aovs=requested_aovs,
-                    reset_history=reset_hist,
-                )
-                offsets = resp.get("aov_offsets", {})
-                byte_len = width * height * 16
+                copied_aovs: dict[str, np.ndarray] = {}
+                with daemon.lock:
+                    graph = build_active_graph_dict(scene)
+                    max_aovs = max(8, len(graph.get("aovs", {})) + 1)
+                    daemon.ensure_session(
+                        width, height, pixel_format="rgba32f", max_aovs=max_aovs
+                    )
+                    requested_aovs = self._ensure_graph_synced(daemon, scene)
+                    sync.sync(daemon, depsgraph, width, height, region_3d=None)
+                    self._frame_id += 1
+                    resp = daemon.render_frame(
+                        self._frame_id,
+                        requested_aovs=requested_aovs,
+                        reset_history=reset_hist,
+                    )
+                    offsets = resp.get("aov_offsets", {})
+                    byte_len = width * height * 16
+                    for aov_name in requested_aovs:
+                        if aov_name not in offsets:
+                            continue
+                        raw_view = daemon.read_aov_view(int(offsets[aov_name]), byte_len)
+                        try:
+                            copied_aovs[aov_name] = np.frombuffer(raw_view, dtype="<f4").copy()
+                        finally:
+                            raw_view.release()
 
                 result = self.begin_result(0, 0, width, height)
-                layer = result.layers[0]
-                for aov_name in requested_aovs:
-                    if aov_name not in offsets:
-                        continue
-                    rpass = layer.passes.get(aov_name)
-                    if rpass is None:
-                        continue
-                    raw_view = daemon.read_aov_view(int(offsets[aov_name]), byte_len)
-                    try:
-                        arr = np.frombuffer(raw_view, dtype="<f4").copy()
-                    finally:
-                        raw_view.release()
-                    rpass.rect.foreach_set(arr)
-                self.end_result(result)
+                try:
+                    layer = result.layers[0]
+                    for aov_name, arr in copied_aovs.items():
+                        rpass = layer.passes.get(aov_name)
+                        if rpass is not None:
+                            rpass.rect.foreach_set(arr)
+                finally:
+                    self.end_result(result)
                 return
             except (BrokenPipeError, EOFError, OSError) as exc:
                 daemon.last_graph_json = ""
@@ -157,46 +171,56 @@ class CuteNPRRenderEngine(bpy.types.RenderEngine):
         daemon = get_daemon()
 
         try:
-            daemon.ensure_session(width, height, pixel_format="rgba8", max_aovs=4)
-            self._ensure_graph_synced(daemon, scene)
-            self._sync.sync(
-                daemon,
-                depsgraph,
-                width,
-                height,
-                region_3d=context.region_data,
-                space_data=getattr(context, "space_data", None),
-            )
-            self._frame_id += 1
-            resp = daemon.render_frame(
-                self._frame_id,
-                requested_aovs=["Combined"],
-                reset_history=False,
-            )
-            offsets = resp.get("aov_offsets", {})
-            combined_offset = int(offsets.get("Combined", 0))
+            sync = self._get_sync(daemon)
             byte_len = width * height * 4
-            raw_view = daemon.read_aov_view(combined_offset, byte_len)
-            try:
-                buf = gpu.types.Buffer("UBYTE", byte_len, raw_view)
-            finally:
-                raw_view.release()
-            self._gpu_tex = gpu.types.GPUTexture((width, height), format="RGBA8", data=buf)
+            raw_bytes: bytes | None = None
+            with daemon.lock:
+                daemon.ensure_session(width, height, pixel_format="rgba8", max_aovs=4)
+                self._ensure_graph_synced(daemon, scene)
+                sync.sync(
+                    daemon,
+                    depsgraph,
+                    width,
+                    height,
+                    region_3d=context.region_data,
+                    space_data=getattr(context, "space_data", None),
+                )
+                self._frame_id += 1
+                resp = daemon.render_frame(
+                    self._frame_id,
+                    requested_aovs=["Combined"],
+                    reset_history=False,
+                )
+                offsets = resp.get("aov_offsets", {})
+                if "Combined" in offsets:
+                    raw_view = daemon.read_aov_view(int(offsets["Combined"]), byte_len)
+                    try:
+                        raw_bytes = raw_view.tobytes()
+                    finally:
+                        raw_view.release()
 
-            shader = gpu.shader.from_builtin("IMAGE")
-            batch = batch_for_shader(
-                shader,
-                "TRI_FAN",
-                {
-                    "pos": ((0, 0), (width, 0), (width, height), (0, height)),
-                    "texCoord": ((0, 0), (1, 0), (1, 1), (0, 1)),
-                },
-            )
-            gpu.state.depth_test_set("NONE")
-            gpu.state.blend_set("NONE")
-            shader.bind()
-            shader.uniform_sampler("image", self._gpu_tex)
-            batch.draw(shader)
+            if raw_bytes is not None:
+                buf = gpu.types.Buffer("UBYTE", byte_len, raw_bytes)
+                self._gpu_tex = gpu.types.GPUTexture((width, height), format="RGBA8", data=buf)
+
+                shader = gpu.shader.from_builtin("IMAGE")
+                batch = batch_for_shader(
+                    shader,
+                    "TRI_FAN",
+                    {
+                        "pos": ((0, 0), (width, 0), (width, height), (0, height)),
+                        "texCoord": ((0, 0), (1, 0), (1, 1), (0, 1)),
+                    },
+                )
+                gpu.state.depth_test_set("NONE")
+                gpu.state.blend_set(
+                    "ALPHA" if getattr(scene.render, "film_transparent", False) else "NONE"
+                )
+                shader.bind()
+                shader.uniform_sampler("image", self._gpu_tex)
+                batch.draw(shader)
+            if daemon.status_banner.startswith("CuteNPR Viewport Error"):
+                daemon.status_banner = ""
         except (BrokenPipeError, EOFError, OSError):
             daemon.last_graph_json = ""
             self.tag_redraw()

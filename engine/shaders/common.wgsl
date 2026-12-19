@@ -22,6 +22,7 @@ struct MaterialGpu {
     surface_params: vec4<f32>, // roughness, metallic, alpha, alpha_clip_threshold
     npr_params: vec4<f32>,     // rim_threshold, rim_intensity, spec_threshold, spec_intensity
     flags: vec4<f32>,          // cel_bands, cel_smoothness, alpha_mode, has_texture
+    override_flags: vec4<f32>, // use_override (0/1), reserved...
 };
 
 struct LightGpu {
@@ -31,6 +32,19 @@ struct LightGpu {
     extra: vec4<f32>,               // spot_blend, cast_shadow, shadow_tile_idx, group_hash
     light_view_proj: mat4x4<f32>,
 };
+
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let l2 = dot(v, v);
+    return select(fallback, v * inverseSqrt(l2), l2 > 1e-10);
+}
+
+fn view_dir_from_pos(view_pos: vec3<f32>, is_ortho: f32) -> vec3<f32> {
+    return select(
+        safe_normalize(-view_pos, vec3<f32>(0.0, 0.0, 1.0)),
+        vec3<f32>(0.0, 0.0, 1.0),
+        is_ortho > 0.5
+    );
+}
 
 fn reconstruct_view_pos(uv: vec2<f32>, rev_depth: f32, inv_proj: mat4x4<f32>) -> vec3<f32> {
     let ndc_x = uv.x * 2.0 - 1.0;

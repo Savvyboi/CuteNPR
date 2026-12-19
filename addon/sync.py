@@ -33,6 +33,7 @@ class SceneSynchronizer:
         self._material_hashes: dict[int, bytes] = {}
         self._last_lights_hash: bytes = b""
         self._last_instances_hash: bytes = b""
+        self._synced_generation: int = -1
 
     def clear_caches(self) -> None:
         self._mesh_hashes.clear()
@@ -51,8 +52,14 @@ class SceneSynchronizer:
         space_data=None,
         jitter_xy: tuple[float, float] = (0.0, 0.0),
     ) -> None:
-        if daemon.needs_full_sync:
+        if (
+            daemon.needs_full_sync
+            or self._synced_generation != daemon.generation
+            or daemon.last_sync_owner != id(self)
+        ):
             self.clear_caches()
+            self._synced_generation = daemon.generation
+            daemon.last_sync_owner = id(self)
             daemon.needs_full_sync = False
 
         self._sync_camera(
@@ -77,15 +84,25 @@ class SceneSynchronizer:
                                 col_inp = src.inputs.get("Color")
                                 str_inp = src.inputs.get("Strength")
                                 strength = float(str_inp.default_value) if str_inp is not None else 1.0
-                                if col_inp is not None and not col_inp.is_linked:
-                                    c = col_inp.default_value
-                                    rgb = [
-                                        float(c[0]) * strength,
-                                        float(c[1]) * strength,
-                                        float(c[2]) * strength,
-                                    ]
-                                    found = True
-                                    break
+                                if col_inp is not None:
+                                    if not col_inp.is_linked:
+                                        c = col_inp.default_value
+                                        rgb = [
+                                            float(c[0]) * strength,
+                                            float(c[1]) * strength,
+                                            float(c[2]) * strength,
+                                        ]
+                                        found = True
+                                        break
+                                    traced, _ = self._trace_color_input(col_inp)
+                                    if traced is not None:
+                                        rgb = [
+                                            float(traced[0]) * strength,
+                                            float(traced[1]) * strength,
+                                            float(traced[2]) * strength,
+                                        ]
+                                        found = True
+                                        break
             if not found:
                 wc = getattr(world, "color", None)
                 if wc is not None:
@@ -117,9 +134,12 @@ class SceneSynchronizer:
                 far = float(cam_data.clip_end)
                 is_ortho = cam_data.type == "ORTHO"
         elif scene.camera is not None:
+            from mathutils import Matrix
+
             cam_obj = scene.camera.evaluated_get(depsgraph)
             cam_data = cam_obj.data
-            view_mat = cam_obj.matrix_world.inverted()
+            loc, rot, _ = cam_obj.matrix_world.decompose()
+            view_mat = Matrix.LocRotScale(loc, rot, Vector((1.0, 1.0, 1.0))).inverted()
             proj_mat = cam_obj.calc_matrix_camera(
                 depsgraph,
                 x=width,
@@ -169,7 +189,8 @@ class SceneSynchronizer:
 
             mw = inst.matrix_world
             pos = mw.translation
-            fwd = (mw.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+            raw_fwd = mw.to_3x3() @ Vector((0.0, 0.0, -1.0))
+            fwd = raw_fwd.normalized() if raw_fwd.length > 1e-6 else Vector((0.0, 0.0, -1.0))
             lg_obj = getattr(obj, "lightgroup", "")
             lg_name = lg_obj.name if hasattr(lg_obj, "name") else str(lg_obj or "")
             cast_shadow = bool(getattr(ld, "use_shadow", True))
@@ -250,10 +271,25 @@ class SceneSynchronizer:
                 else:
                     uv_data = np.zeros((n_loops, 2), dtype=np.float32)
 
-                base_ptr = obj.data.as_pointer() if obj.data is not None else obj.as_pointer()
+                base_ptr = (
+                    obj_eval.data.as_pointer()
+                    if (obj.type == "MESH" and obj_eval.data is not None)
+                    else obj_eval.as_pointer()
+                )
                 unique_mats = np.unique(tri_mat_idx)
                 tri_loops_2d = tri_loops.reshape(n_tris, 3)
                 mw_col = _mat4_col_major(inst.matrix_world)
+
+                is_inst = bool(getattr(inst, "is_instance", False))
+                if is_inst:
+                    pid = tuple(getattr(inst, "persistent_id", ()))
+                    if pid:
+                        inst_key = hash(pid) & 0x7FFFFFFFFFFFFFFF
+                    else:
+                        inst_key = int(getattr(inst, "random_id", 0) or ((inst_idx + 1) * 2654435761))
+                    base_obj_id = ((obj.as_pointer() ^ inst_key) & 0xFFFFFFFF) or 1
+                else:
+                    base_obj_id = (obj.as_pointer() & 0xFFFFFFFF) or 1
 
                 for m_idx in unique_mats:
                     m_idx_int = int(m_idx)
@@ -262,11 +298,11 @@ class SceneSynchronizer:
                         & 0x7FFFFFFFFFFFFFFF
                     )
 
-                    mat = (
-                        obj.material_slots[m_idx_int].material
-                        if 0 <= m_idx_int < len(obj.material_slots)
-                        else None
-                    )
+                    mat = None
+                    if 0 <= m_idx_int < len(mesh.materials):
+                        mat = mesh.materials[m_idx_int]
+                    if mat is None and 0 <= m_idx_int < len(obj.material_slots):
+                        mat = obj.material_slots[m_idx_int].material
                     mat_id = (
                         (mat.as_pointer() & 0x7FFFFFFFFFFFFFFF) if mat is not None else 0
                     )
@@ -307,11 +343,9 @@ class SceneSynchronizer:
                             )
                             self._mesh_hashes[sub_mesh_id] = geo_hash
 
-                    rand_id = getattr(inst, "random_id", 0) or ((inst_idx + 1) * 2654435761)
-                    obj_id = ((obj.as_pointer() ^ rand_id ^ (m_idx_int * 31)) & 0xFFFFFFFF) or 1
                     instances_payload.append(
                         {
-                            "obj_id": int(obj_id),
+                            "obj_id": int(base_obj_id),
                             "mesh_id": sub_mesh_id,
                             "material_id": mat_id,
                             "transform_mat4": mw_col,
@@ -411,9 +445,11 @@ class SceneSynchronizer:
 
             nt = getattr(mat, "node_tree", None)
             if nt is not None:
-                shader_node, has_transparent_mix = self._find_primary_shader_node(nt)
+                shader_node, has_transparent_mix, mix_alpha_img = self._find_primary_shader_node(nt)
                 if has_transparent_mix:
                     alpha_mode = "clip"
+                    if mix_alpha_img is not None:
+                        image = mix_alpha_img
                 if shader_node is not None:
                     stype = shader_node.type
                     if stype == "BSDF_PRINCIPLED":
@@ -495,6 +531,7 @@ class SceneSynchronizer:
             "cel_bands": 2,
             "cel_smoothness": 0.03,
             "outline_color": [0.06, 0.05, 0.08, 1.0],
+            "use_override": False,
         }
         custom_wgsl_path = None
         if npr_mat is not None and getattr(npr_mat, "use_override", False):
@@ -508,6 +545,7 @@ class SceneSynchronizer:
                 "cel_bands": int(npr_mat.cel_bands),
                 "cel_smoothness": float(npr_mat.cel_smoothness),
                 "outline_color": list(npr_mat.outline_color),
+                "use_override": True,
             }
             if npr_mat.custom_wgsl_path:
                 custom_wgsl_path = npr_mat.custom_wgsl_path
@@ -526,7 +564,7 @@ class SceneSynchronizer:
             "image": image,
         }
 
-    def _find_primary_shader_node(self, node_tree) -> tuple[Any, bool]:
+    def _find_primary_shader_node(self, node_tree) -> tuple[Any, bool, Any]:
         out_node = None
         for n in node_tree.nodes:
             if n.type == "OUTPUT_MATERIAL":
@@ -536,35 +574,39 @@ class SceneSynchronizer:
                 if out_node is None:
                     out_node = n
         if out_node is None:
-            return None, False
+            return None, False, None
         surf = out_node.inputs.get("Surface")
         if surf is None or not surf.is_linked:
-            return None, False
+            return None, False, None
         return self._unwrap_mix_shader(surf.links[0].from_node, depth=0)
 
-    def _unwrap_mix_shader(self, node, depth: int) -> tuple[Any, bool]:
+    def _unwrap_mix_shader(self, node, depth: int) -> tuple[Any, bool, Any]:
         if node is None or depth > 6:
-            return None, False
+            return None, False, None
         if node.type == "MIX_SHADER":
             in1 = node.inputs[1].links[0].from_node if node.inputs[1].is_linked else None
             in2 = node.inputs[2].links[0].from_node if node.inputs[2].is_linked else None
             t1 = in1.type if in1 is not None else None
             t2 = in2.type if in2 is not None else None
+            fac_inp = node.inputs[0]
+            fac_img = None
+            if fac_inp.is_linked:
+                _, fac_img = self._trace_color_input(fac_inp, depth + 1)
             if t1 == "BSDF_TRANSPARENT" and in2 is not None:
-                res, _ = self._unwrap_mix_shader(in2, depth + 1)
-                return res, True
+                res, _, sub_img = self._unwrap_mix_shader(in2, depth + 1)
+                return res, True, (sub_img if sub_img is not None else fac_img)
             if t2 == "BSDF_TRANSPARENT" and in1 is not None:
-                res, _ = self._unwrap_mix_shader(in1, depth + 1)
-                return res, True
-            fac = node.inputs[0].default_value
+                res, _, sub_img = self._unwrap_mix_shader(in1, depth + 1)
+                return res, True, (sub_img if sub_img is not None else fac_img)
+            fac = float(fac_inp.default_value) if not fac_inp.is_linked else 0.5
             primary = in2 if fac >= 0.5 else in1
             fallback = in1 if fac >= 0.5 else in2
             if primary is not None:
                 return self._unwrap_mix_shader(primary, depth + 1)
             if fallback is not None:
                 return self._unwrap_mix_shader(fallback, depth + 1)
-            return None, False
-        return node, False
+            return None, False, None
+        return node, False, None
 
     def _trace_color_input(self, socket, depth: int = 0) -> tuple[list[float] | None, Any]:
         if socket is None:
@@ -597,7 +639,14 @@ class SceneSynchronizer:
             if not rgba_inputs:
                 rgba_inputs = [inp for inp in node.inputs if inp.name in {"Color1", "Color2"}]
             if len(rgba_inputs) >= 2:
-                fac_inp = node.inputs.get("Factor") or node.inputs.get("Fac")
+                fac_inp = next(
+                    (
+                        inp
+                        for inp in node.inputs
+                        if inp.name in {"Factor", "Fac"} and inp.enabled and inp.type == "VALUE"
+                    ),
+                    None,
+                )
                 fac = float(fac_inp.default_value) if (fac_inp is not None and not fac_inp.is_linked) else 0.5
                 c_a, img_a = self._trace_color_input(rgba_inputs[0], depth + 1)
                 c_b, img_b = self._trace_color_input(rgba_inputs[1], depth + 1)
