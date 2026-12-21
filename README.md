@@ -65,6 +65,18 @@ python tests\verify.py --verify-phase2
 python tests\verify.py --verify-phase3
 python tests\verify.py --scene lights --orbit-120
 
+# Run visual Lookdev, Performance & Bug QA dashboard (opens HTML report)
+python tests\qa_suite.py --open
+python tests\qa_suite.py --suite lookdev --quick --open
+python tests\qa_suite.py --suite perf
+python tests\qa_suite.py --suite bug
+python tests\qa_suite.py --suite lookdev --update-golden
+
+# AI-agent self-iteration mode (compact brief + 4x zoomed crops + baseline diffs)
+# See tests/qa/AGENT_QA_PLAYBOOK.md for the full loop
+python tests\qa_suite.py --agent --save-baseline
+python tests\qa_suite.py --suite lookdev --quick --agent --compare-baseline
+
 # Validate & package Blender 5.x extension
 blender --factory-startup --command extension validate addon
 blender --factory-startup --command extension build --source-dir addon --output-dir dist

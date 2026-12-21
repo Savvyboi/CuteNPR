@@ -65,7 +65,7 @@ fn linearize_view_depth(uv: vec2<f32>, rev_depth: f32, inv_proj: mat4x4<f32>) ->
 fn cel_ramp(ndotl: f32, bands: f32, smoothness: f32) -> f32 {
     let s = max(smoothness, 0.005);
     if bands <= 2.0 {
-        return smoothstep(0.08 - s, 0.08 + s, ndotl);
+        return smoothstep(0.18 - s, 0.18 + s, ndotl);
     }
     let t = clamp((ndotl + 0.1) / 1.1, 0.0, 1.0);
     let steps = max(bands - 1.0, 1.0);

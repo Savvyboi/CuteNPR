@@ -8,7 +8,7 @@ from typing import Any
 import blf
 import bpy
 import gpu
-from gpu_extras.batch import batch_for_shader
+from gpu_extras.presets import draw_texture_2d
 import numpy as np
 
 from .daemon import get_daemon, resolve_shader_dir
@@ -172,10 +172,10 @@ class CuteNPRRenderEngine(bpy.types.RenderEngine):
 
         try:
             sync = self._get_sync(daemon)
-            byte_len = width * height * 4
-            raw_bytes: bytes | None = None
+            byte_len = width * height * 16
+            pixels: np.ndarray | None = None
             with daemon.lock:
-                daemon.ensure_session(width, height, pixel_format="rgba8", max_aovs=4)
+                daemon.ensure_session(width, height, pixel_format="rgba32f", max_aovs=4)
                 self._ensure_graph_synced(daemon, scene)
                 sync.sync(
                     daemon,
@@ -195,30 +195,28 @@ class CuteNPRRenderEngine(bpy.types.RenderEngine):
                 if "Combined" in offsets:
                     raw_view = daemon.read_aov_view(int(offsets["Combined"]), byte_len)
                     try:
-                        raw_bytes = raw_view.tobytes()
+                        pixels = np.ascontiguousarray(
+                            np.frombuffer(raw_view, dtype="<f4"), dtype=np.float32
+                        ).copy()
                     finally:
                         raw_view.release()
 
-            if raw_bytes is not None:
-                buf = gpu.types.Buffer("UBYTE", byte_len, raw_bytes)
-                self._gpu_tex = gpu.types.GPUTexture((width, height), format="RGBA8", data=buf)
+            if pixels is not None:
+                buf = gpu.types.Buffer("FLOAT", pixels.size, pixels)
+                self._gpu_tex = gpu.types.GPUTexture((width, height), format="RGBA32F", data=buf)
 
-                shader = gpu.shader.from_builtin("IMAGE")
-                batch = batch_for_shader(
-                    shader,
-                    "TRI_FAN",
-                    {
-                        "pos": ((0, 0), (width, 0), (width, height), (0, height)),
-                        "texCoord": ((0, 0), (1, 0), (1, 1), (0, 1)),
-                    },
-                )
                 gpu.state.depth_test_set("NONE")
                 gpu.state.blend_set(
                     "ALPHA" if getattr(scene.render, "film_transparent", False) else "NONE"
                 )
-                shader.bind()
-                shader.uniform_sampler("image", self._gpu_tex)
-                batch.draw(shader)
+                draw_texture_2d(
+                    self._gpu_tex,
+                    (0, 0),
+                    width,
+                    height,
+                    is_scene_linear_with_rec709_srgb_target=True,
+                )
+                gpu.state.blend_set("NONE")
             if daemon.status_banner.startswith("CuteNPR Viewport Error"):
                 daemon.status_banner = ""
         except (BrokenPipeError, EOFError, OSError):

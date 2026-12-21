@@ -688,6 +688,60 @@ scene.cutenpr_settings.use_taa = False
 scene.render.filepath = {repr(str(out_dir / 'default_graph_taa_off.png'))}
 bpy.ops.render.render(write_still=True)
 
+# 4. Regression test for Blender 5.1 viewport GPUTexture FLOAT Buffer constraint
+import types as _types
+import numpy as np
+from addon import engine as _eng
+from addon.daemon import get_daemon as _get_daemon
+
+class _MockBuffer:
+    def __init__(self, fmt, size, data):
+        self.fmt = fmt
+        self.size = size
+        self.data = np.asarray(data, dtype=np.float32 if fmt == 'FLOAT' else np.uint8)
+        assert self.data.size == size, f"Buffer size mismatch: {{self.data.size}} != {{size}}"
+
+class _MockGPUTexture:
+    def __init__(self, size, format='RGBA32F', data=None):
+        if data is not None and data.fmt != 'FLOAT':
+            raise ValueError("GPUTexture.__new__: Only Buffer of format `FLOAT` is currently supported")
+        assert format == 'RGBA32F', f"Expected RGBA32F, got {{format}}"
+        w, h = size
+        assert data is not None and data.size == w * h * 4
+        assert np.isfinite(data.data).all(), "Non-finite pixels uploaded to GPUTexture"
+        self.width, self.height = w, h
+
+_blend_states = []
+_drawn = []
+_orig_gpu = _eng.gpu
+_orig_draw = _eng.draw_texture_2d
+_eng.gpu = _types.SimpleNamespace(
+    types=_types.SimpleNamespace(Buffer=_MockBuffer, GPUTexture=_MockGPUTexture),
+    state=_types.SimpleNamespace(
+        depth_test_set=lambda mode: None,
+        blend_set=lambda mode: _blend_states.append(mode),
+    ),
+)
+def _mock_draw_tex(tex, pos, w, h, is_scene_linear_with_rec709_srgb_target=False):
+    _drawn.append((tex.width, tex.height, pos, w, h, is_scene_linear_with_rec709_srgb_target))
+_eng.draw_texture_2d = _mock_draw_tex
+try:
+    _mock_ctx = _types.SimpleNamespace(
+        region=_types.SimpleNamespace(width=64, height=48),
+        region_data=None,
+        space_data=None,
+    )
+    _fake_self = _types.SimpleNamespace(_frame_id=0, _gpu_tex=None, _get_sync=_eng.CuteNPRRenderEngine._get_sync, _ensure_graph_synced=lambda d, s: _eng.CuteNPRRenderEngine._ensure_graph_synced(None, d, s), _draw_banner=lambda *a: None, tag_redraw=lambda: None)
+    _d = _get_daemon()
+    _d.status_banner = ""
+    _eng.CuteNPRRenderEngine.view_draw(_fake_self, _mock_ctx, bpy.context.evaluated_depsgraph_get())
+    assert not _d.status_banner, f"Unexpected viewport banner: {{_d.status_banner}}"
+    assert _drawn == [(64, 48, (0, 0), 64, 48, True)], f"Unexpected draw call: {{_drawn}}"
+    assert _blend_states[-1] == "NONE", f"Expected blend state reset to NONE, got {{_blend_states}}"
+finally:
+    _eng.gpu = _orig_gpu
+    _eng.draw_texture_2d = _orig_draw
+
 addon.unregister()
 """
         _run_blender_expr(script)

@@ -112,7 +112,8 @@ fn fs_main(in: VsOut) -> LightOut {
     let bands = select(pass_bands, mat.flags.x, mat_override);
     let smooth_w = select(pass_smooth, mat.flags.y, mat_override);
 
-    var self_accum = 0.0;
+    var self_num = 0.0;
+    var self_den = 0.0;
     var cast_accum = 1.0;
     var light_accum = vec3<f32>(0.0);
     var spec_accum = vec3<f32>(0.0);
@@ -133,7 +134,7 @@ fn fs_main(in: VsOut) -> LightOut {
             let to_light = l.position_kind.xyz - world_pos;
             let dist = max(length(to_light), 1e-4);
             l_dir_world = to_light / dist;
-            atten = 1.0 / (1.0 + 0.09 * dist + 0.032 * dist * dist);
+            atten = 1.0 / (1.0 + 0.15 * dist + 0.12 * dist * dist);
             if kind == 2u {
                 let spot_fwd = safe_normalize(l.direction_intensity.xyz, vec3<f32>(0.0, 0.0, -1.0));
                 let cos_a = dot(-l_dir_world, spot_fwd);
@@ -148,8 +149,8 @@ fn fs_main(in: VsOut) -> LightOut {
         }
 
         let energy_scale = select(
-            min(l.direction_intensity.w * 0.24, 1.15),
-            min(l.direction_intensity.w * 0.008, 1.10),
+            min(l.direction_intensity.w * 0.28, 1.05),
+            min(l.direction_intensity.w * 0.0055, 0.85),
             kind == 1u || kind == 2u || kind == 3u
         );
         let ndotl = dot(world_n, l_dir_world);
@@ -157,24 +158,33 @@ fn fs_main(in: VsOut) -> LightOut {
         let cast_vis = mix(1.0, sample_shadow_tile(world_pos, world_n, ndotl, l), params.cast_shadow_strength);
         let combined_vis = min(self_band, cast_vis);
 
-        self_accum = max(self_accum, self_band);
+        let lit_col = l.color_spot_size.rgb * energy_scale * atten;
+        let l_weight = max(dot(lit_col, vec3<f32>(0.299, 0.587, 0.114)), 0.0);
+        let w_self = l_weight * l_weight;
+        self_num = self_num + self_band * w_self;
+        self_den = self_den + w_self;
         cast_accum = min(cast_accum, cast_vis);
 
-        let lit_col = l.color_spot_size.rgb * energy_scale * atten;
         let cast_tint = mix(params.cast_shadow_tint.rgb, vec3<f32>(1.0), cast_vis);
         light_accum = light_accum + lit_col * combined_vis * cast_tint;
 
-        // Stylized specular
+        // Roughness-aware stylized specular
         let l_dir_view = safe_normalize((cam.view * vec4<f32>(l_dir_world, 0.0)).xyz, view_dir);
         let h_view = safe_normalize(l_dir_view + view_dir, view_dir);
         let ndoth = max(dot(view_n, h_view), 0.0);
-        let spec_step = smoothstep(
-            mat.npr_params.z - 0.02,
-            mat.npr_params.z + 0.02,
-            pow(ndoth, mix(64.0, 8.0, mat.surface_params.x))
-        );
-        spec_accum = spec_accum + lit_col * spec_step * mat.npr_params.w * params.specular_boost * combined_vis;
+        let rough = clamp(mat.surface_params.x, 0.04, 1.0);
+        let gloss = 1.0 - rough;
+        let spec_pow = mix(6.0, 96.0, gloss * gloss);
+        let raw_spec = pow(ndoth, spec_pow);
+        let spec_thresh = clamp(mat.npr_params.z * 0.58, 0.15, 0.95);
+        let spec_edge = mix(0.02, 0.22, rough);
+        let spec_step = smoothstep(spec_thresh - spec_edge, spec_thresh + spec_edge, raw_spec);
+        let spec_energy = mix(0.03, 2.25, gloss * gloss);
+        let spec_col = mix(vec3<f32>(1.0), albedo, mat.surface_params.y);
+        spec_accum = spec_accum + lit_col * spec_col * spec_step * spec_energy * mat.npr_params.w * params.specular_boost * combined_vis;
     }
+
+    let self_accum = select(1.0, clamp(self_num / self_den, 0.0, 1.0), self_den > 1e-6);
 
     // Rim light
     let fresnel = 1.0 - max(dot(view_n, view_dir), 0.0);
@@ -182,10 +192,14 @@ fn fs_main(in: VsOut) -> LightOut {
         * mat.npr_params.y * params.rim_boost;
 
     let emission = mat.emission_color_strength.rgb * mat.emission_color_strength.w;
+    // Smooth exposure knee keeps diffuse lighting below AgX's highlight desaturation zone.
+    let direct_compressed = light_accum / (vec3<f32>(1.0) + light_accum * 0.40);
+    let cast_mod = mix(params.cast_shadow_tint.rgb * 0.36, vec3<f32>(1.0), cast_accum);
     let ambient = params.ambient_color.rgb * params.ambient_color.w;
-    let shadow_base = mat.shadow_tint.rgb * (ambient + vec3<f32>(0.22));
-    let total_light = min(shadow_base + light_accum, vec3<f32>(1.35));
-    let final_rgb = albedo * total_light + spec_accum + mat.rim_color.rgb * rim + emission;
+    let shadow_chroma = mix(vec3<f32>(1.0), albedo * 1.35, 0.40);
+    let shadow_base = mat.shadow_tint.rgb * shadow_chroma * (ambient * 0.45 + vec3<f32>(0.10));
+    let shaded_light = shadow_base * (1.0 - clamp(min(self_accum, cast_accum), 0.0, 1.0) * 0.72) + direct_compressed * cast_mod;
+    let final_rgb = albedo * shaded_light + spec_accum + mat.rim_color.rgb * rim + emission;
 
     out.lit_color = vec4<f32>(final_rgb, 1.0);
     out.shadow_mask = vec4<f32>(self_accum, cast_accum, min(self_accum, cast_accum), 1.0);
