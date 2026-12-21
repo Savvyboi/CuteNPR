@@ -10,6 +10,10 @@ struct BlitParams {
     near: f32,
     far: f32,
     inv_proj: mat4x4<f32>,
+    flip_y: u32,     // 1 to vertically flip in.uv.y during readback (Blender bottom-up order)
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0)
@@ -44,18 +48,19 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(in.uv.x, select(in.uv.y, 1.0 - in.uv.y, params.flip_y != 0u));
     let dims = textureDimensions(src_tex);
-    let coord = clamp(vec2<i32>(in.uv * vec2<f32>(dims)), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+    let coord = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
 
     if params.mode == 2u {
         let d_dims = textureDimensions(src_depth);
-        let d_coord = clamp(vec2<i32>(in.uv * vec2<f32>(d_dims)), vec2<i32>(0), vec2<i32>(d_dims) - vec2<i32>(1));
+        let d_coord = clamp(vec2<i32>(uv * vec2<f32>(d_dims)), vec2<i32>(0), vec2<i32>(d_dims) - vec2<i32>(1));
         let rev_z = textureLoad(src_depth, d_coord, 0);
         if rev_z <= 0.00001 {
             return vec4<f32>(0.0, 0.0, 0.0, 0.0);
         }
-        let ndc_x = in.uv.x * 2.0 - 1.0;
-        let ndc_y = 1.0 - in.uv.y * 2.0;
+        let ndc_x = uv.x * 2.0 - 1.0;
+        let ndc_y = 1.0 - uv.y * 2.0;
         let vp = params.inv_proj * vec4<f32>(ndc_x, ndc_y, rev_z, 1.0);
         let lin_z = max(-(vp.z / max(vp.w, 1e-6)), 0.0);
         let norm_d = clamp(1.0 - (lin_z - params.near) / max(params.far - params.near, 1e-3), 0.05, 1.0);
@@ -85,6 +90,16 @@ pub struct BlitParams {
     pub near: f32,
     pub far: f32,
     pub inv_proj: [[f32; 4]; 4],
+    pub flip_y: u32,
+    pub _pad: [u32; 3],
+}
+
+struct CachedReadbackTarget {
+    width: u32,
+    height: u32,
+    pixel_format: PixelFormat,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
 }
 
 pub struct BlitPass {
@@ -92,7 +107,8 @@ pub struct BlitPass {
     pipeline_rgba8: wgpu::RenderPipeline,
     pipeline_rgba16f: wgpu::RenderPipeline,
     pipeline_rgba32f: wgpu::RenderPipeline,
-    uniform_buf: wgpu::Buffer,
+    uniform_bufs: Vec<wgpu::Buffer>,
+    readback_target: Option<CachedReadbackTarget>,
     dummy_color: wgpu::TextureView,
     dummy_depth: wgpu::TextureView,
 }
@@ -178,13 +194,6 @@ impl BlitPass {
         let pipeline_rgba16f = make_pipe(wgpu::TextureFormat::Rgba16Float, "blit_rgba16f");
         let pipeline_rgba32f = make_pipe(wgpu::TextureFormat::Rgba32Float, "blit_rgba32f");
 
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("blit_uniform"),
-            size: std::mem::size_of::<BlitParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         let dummy_color_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("blit_dummy_color"),
             size: wgpu::Extent3d {
@@ -222,7 +231,8 @@ impl BlitPass {
             pipeline_rgba8,
             pipeline_rgba16f,
             pipeline_rgba32f,
-            uniform_buf,
+            uniform_bufs: Vec::new(),
+            readback_target: None,
             dummy_color,
             dummy_depth,
         }
@@ -241,6 +251,8 @@ impl BlitPass {
             near: 0.1,
             far: 100.0,
             inv_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
+            flip_y: 0,
+            _pad: [0; 3],
         };
         let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("blit_copy16f_uniform"),
@@ -284,41 +296,74 @@ impl BlitPass {
         rpass.draw(0..3, 0..1);
     }
 
+    pub fn ensure_readback_target(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        pixel_format: PixelFormat,
+    ) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needs_create = match &self.readback_target {
+            Some(t) => t.width != w || t.height != h || t.pixel_format != pixel_format,
+            None => true,
+        };
+        if needs_create {
+            let out_fmt = match pixel_format {
+                PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+                PixelFormat::Rgba32f => wgpu::TextureFormat::Rgba32Float,
+            };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("blit_out_cached"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: out_fmt,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.readback_target = Some(CachedReadbackTarget {
+                width: w,
+                height: h,
+                pixel_format,
+                texture,
+                view,
+            });
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn convert_to_readback_texture(
-        &self,
+    pub fn encode_readback_blit(
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        aov_slot: usize,
         color_view: Option<&wgpu::TextureView>,
         depth_view: Option<&wgpu::TextureView>,
         mode: u32,
         to_srgb: bool,
+        flip_y: bool,
         near: f32,
         far: f32,
         inv_proj: [[f32; 4]; 4],
-        width: u32,
-        height: u32,
         pixel_format: PixelFormat,
-    ) -> wgpu::Texture {
-        let out_fmt = match pixel_format {
-            PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
-            PixelFormat::Rgba32f => wgpu::TextureFormat::Rgba32Float,
-        };
-        let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("blit_out"),
-            size: wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: out_fmt,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    ) -> &wgpu::Texture {
+        while self.uniform_bufs.len() <= aov_slot {
+            self.uniform_bufs.push(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("blit_uniform_slot"),
+                size: std::mem::size_of::<BlitParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
 
         let params = BlitParams {
             mode,
@@ -326,8 +371,11 @@ impl BlitPass {
             near,
             far,
             inv_proj,
+            flip_y: u32::from(flip_y),
+            _pad: [0; 3],
         };
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&params));
+        let ubuf = &self.uniform_bufs[aov_slot];
+        queue.write_buffer(ubuf, 0, bytemuck::bytes_of(&params));
 
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit_bg"),
@@ -335,7 +383,7 @@ impl BlitPass {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
+                    resource: ubuf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -352,14 +400,15 @@ impl BlitPass {
             ],
         });
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("blit_enc"),
-        });
+        let target = self
+            .readback_target
+            .as_ref()
+            .expect("ensure_readback_target must be called before encode_readback_blit");
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blit_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &dst_view,
+                    view: &target.view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -378,7 +427,16 @@ impl BlitPass {
             rpass.set_bind_group(0, &bg, &[]);
             rpass.draw(0..3, 0..1);
         }
-        queue.submit(Some(encoder.finish()));
-        dst_tex
+        &target.texture
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_blit_params_size_alignment() {
+        assert_eq!(std::mem::size_of::<BlitParams>(), 96);
     }
 }

@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::gpu_context::readback_texture_flipped_y;
-use crate::ipc::{PixelFormat, ShaderError};
+use crate::gpu_context::aligned_bytes_per_row;
+use crate::ipc::{PixelFormat, ShaderError, SharedPixelBuffer};
 use crate::passes::blit::BlitPass;
 use crate::passes::edge_detect::EdgeDetectPass;
 use crate::passes::forward_alpha::ForwardAlphaPass;
@@ -333,6 +333,8 @@ pub struct RenderGraphExecutor {
     forward_alpha_pass: ForwardAlphaPass,
     pub taa_pass: TaaPass,
     blit_pass: BlitPass,
+    staging_buffers: Vec<wgpu::Buffer>,
+    staging_buf_size: u64,
     gbuffer_targets: Option<GBufferTargets>,
     pool: ResourcePool,
     custom_passes: HashMap<String, CustomWgslPass>,
@@ -406,6 +408,8 @@ impl RenderGraphExecutor {
             forward_alpha_pass,
             taa_pass,
             blit_pass,
+            staging_buffers: Vec::new(),
+            staging_buf_size: 0,
             gbuffer_targets: None,
             pool: ResourcePool::new(),
             custom_passes: HashMap::new(),
@@ -709,8 +713,23 @@ impl RenderGraphExecutor {
         (any_reloaded, self.current_errors())
     }
 
+    fn ensure_staging_buffers(&mut self, device: &wgpu::Device, count: usize, buf_size: u64) {
+        if self.staging_buf_size != buf_size {
+            self.staging_buffers.clear();
+            self.staging_buf_size = buf_size;
+        }
+        while self.staging_buffers.len() < count {
+            self.staging_buffers.push(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("readback_staging_cached"),
+                size: buf_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_and_readback(
+    pub fn execute_and_write_shm(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -720,8 +739,10 @@ impl RenderGraphExecutor {
         pixel_format: PixelFormat,
         requested_aovs: &[String],
         reset_history: bool,
-        scratch_pixels: &mut Vec<u8>,
-    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        shm: Option<&mut SharedPixelBuffer>,
+        target_slot: u32,
+        max_aovs: u32,
+    ) -> Result<HashMap<String, u64>, String> {
         let w = width.max(1);
         let h = height.max(1);
 
@@ -1019,26 +1040,38 @@ impl RenderGraphExecutor {
             }
         }
 
-        queue.submit(Some(encoder.finish()));
+        let Some(shm) = shm else {
+            queue.submit(Some(encoder.finish()));
+            scene.advance_history();
+            return Ok(HashMap::new());
+        };
 
-        // Readback requested AOVs
-        let aovs = if requested_aovs.is_empty() {
+        // Batched single-submit readback with GPU Y-flip and direct copy into shared memory.
+        let aovs: Vec<String> = if requested_aovs.is_empty() {
             vec!["Combined".to_string()]
         } else {
-            requested_aovs.to_vec()
+            requested_aovs
+                .iter()
+                .take(max_aovs.max(1) as usize)
+                .cloned()
+                .collect()
         };
         let to_srgb = pixel_format == PixelFormat::Rgba8;
         let bpp = pixel_format.bytes_per_pixel() as u32;
-        let byte_size = (w as usize) * (h as usize) * (bpp as usize);
-        if scratch_pixels.len() != byte_size {
-            scratch_pixels.resize(byte_size, 0);
-        }
+        let row_bytes = (w as usize) * (bpp as usize);
+        let byte_size = row_bytes * (h as usize);
+        let padded_row = aligned_bytes_per_row(w, bpp);
+        let buf_size = (padded_row as u64) * (h as u64);
 
-        let mut results = Vec::with_capacity(aovs.len());
-        for aov_name in aovs {
+        self.blit_pass
+            .ensure_readback_target(device, w, h, pixel_format);
+        self.ensure_staging_buffers(device, aovs.len(), buf_size);
+
+        let gbuf = self.gbuffer_targets.as_ref().unwrap();
+        for (idx, aov_name) in aovs.iter().enumerate() {
             let res_name = if aov_name == "Combined" {
                 self.graph.final_output.as_str()
-            } else if let Some(mapped) = self.graph.aovs.get(&aov_name) {
+            } else if let Some(mapped) = self.graph.aovs.get(aov_name) {
                 mapped.as_str()
             } else {
                 match aov_name.as_str() {
@@ -1065,26 +1098,116 @@ impl RenderGraphExecutor {
                 }
             };
 
-            let readback_tex = self.blit_pass.convert_to_readback_texture(
+            let readback_tex = self.blit_pass.encode_readback_blit(
                 device,
                 queue,
+                &mut encoder,
+                idx,
                 color_view,
                 depth_view,
                 mode,
                 srgb_flag,
+                true,
                 near,
                 far,
                 inv_proj,
-                w,
-                h,
                 pixel_format,
             );
-            readback_texture_flipped_y(device, queue, &readback_tex, w, h, bpp, scratch_pixels)?;
-            results.push((aov_name, scratch_pixels.clone()));
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: readback_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.staging_buffers[idx],
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_row),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        queue.submit(Some(encoder.finish()));
+
+        let mut receivers = Vec::with_capacity(aovs.len());
+        for buf in self.staging_buffers.iter().take(aovs.len()) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            buf.slice(..)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+            receivers.push(rx);
+        }
+        device.poll(wgpu::Maintain::Wait);
+
+        let mut map_ok = Vec::with_capacity(aovs.len());
+        let mut first_err: Option<String> = None;
+        for rx in receivers {
+            match rx.recv() {
+                Ok(Ok(())) => map_ok.push(true),
+                Ok(Err(e)) => {
+                    map_ok.push(false);
+                    if first_err.is_none() {
+                        first_err = Some(format!("Readback map_async error: {e}"));
+                    }
+                }
+                Err(e) => {
+                    map_ok.push(false);
+                    if first_err.is_none() {
+                        first_err = Some(format!("Readback channel error: {e}"));
+                    }
+                }
+            }
+        }
+
+        let mut aov_offsets = HashMap::with_capacity(aovs.len());
+        let base = shm.slot_base_offset(target_slot);
+        let stride = padded_row as usize;
+        for (idx, aov_name) in aovs.iter().enumerate() {
+            if !map_ok[idx] {
+                continue;
+            }
+            if first_err.is_none() {
+                let off = base + idx * byte_size;
+                match shm.slice_mut(off, byte_size) {
+                    Ok(dst) => {
+                        let mapped = self.staging_buffers[idx].slice(..).get_mapped_range();
+                        if stride == row_bytes {
+                            dst.copy_from_slice(&mapped[..byte_size]);
+                        } else {
+                            for y in 0..(h as usize) {
+                                let src_off = y * stride;
+                                let dst_off = y * row_bytes;
+                                dst[dst_off..dst_off + row_bytes]
+                                    .copy_from_slice(&mapped[src_off..src_off + row_bytes]);
+                            }
+                        }
+                        drop(mapped);
+                        aov_offsets.insert(aov_name.clone(), off as u64);
+                    }
+                    Err(e) => {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            self.staging_buffers[idx].unmap();
+        }
+
+        if let Some(e) = first_err {
+            return Err(e);
         }
 
         scene.advance_history();
-        Ok(results)
+        Ok(aov_offsets)
     }
 
     fn _unused_resolve_marker(&self) {}

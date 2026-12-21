@@ -374,6 +374,20 @@ impl SharedPixelBuffer {
         }
         Ok(())
     }
+
+    pub fn slice_mut(&mut self, byte_offset: usize, len: usize) -> Result<&mut [u8], String> {
+        let end = byte_offset.saturating_add(len);
+        let cap = self.shmem.len();
+        if end > cap {
+            return Err(format!(
+                "Shared memory write out of bounds: {end} > {cap}"
+            ));
+        }
+        unsafe {
+            let slice = self.shmem.as_slice_mut();
+            Ok(&mut slice[byte_offset..end])
+        }
+    }
 }
 
 #[cfg(test)]

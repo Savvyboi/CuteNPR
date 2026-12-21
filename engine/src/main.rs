@@ -361,9 +361,6 @@ fn handle_message(
             let w = session.width;
             let h = session.height;
             let byte_size = SharedPixelBuffer::image_byte_size(w, h, session.pixel_format);
-            if session.scratch_pixels.len() != byte_size {
-                session.scratch_pixels.resize(byte_size, 0);
-            }
 
             let changed = rt
                 .watcher
@@ -376,6 +373,9 @@ fn handle_message(
             let mut aov_offsets = HashMap::new();
 
             if !session.scene_synced && rt.scene.instances.is_empty() {
+                if session.scratch_pixels.len() != byte_size {
+                    session.scratch_pixels.resize(byte_size, 0);
+                }
                 if let Err(e) = rt.gpu.render_fallback_gradient(
                     w,
                     h,
@@ -403,7 +403,7 @@ fn handle_message(
                     }
                 }
             } else {
-                match rt.executor.execute_and_readback(
+                match rt.executor.execute_and_write_shm(
                     &rt.gpu.device,
                     &rt.gpu.queue,
                     &mut rt.scene,
@@ -412,28 +412,12 @@ fn handle_message(
                     session.pixel_format,
                     &requested_aovs,
                     reset_history,
-                    &mut session.scratch_pixels,
+                    session.shm.as_mut(),
+                    target_slot,
+                    session.max_aovs,
                 ) {
-                    Ok(aov_buffers) => {
-                        if let Some(shm) = session.shm.as_mut() {
-                            let base = shm.slot_base_offset(target_slot);
-                            for (idx, (name, bytes)) in aov_buffers.into_iter().enumerate() {
-                                if idx >= session.max_aovs as usize {
-                                    break;
-                                }
-                                let off = base + idx * byte_size;
-                                if let Err(e) = shm.write_bytes(off, &bytes) {
-                                    shader_errors.push(ipc::ShaderError {
-                                        file: "ipc.rs".to_string(),
-                                        line: 0,
-                                        column: 0,
-                                        message: e,
-                                    });
-                                    break;
-                                }
-                                aov_offsets.insert(name, off as u64);
-                            }
-                        }
+                    Ok(offsets) => {
+                        aov_offsets = offsets;
                     }
                     Err(e) => {
                         shader_errors.push(ipc::ShaderError {

@@ -63,6 +63,7 @@ class CuteNPRRenderEngine(bpy.types.RenderEngine):
         super().__init__(*args, **kwargs)
         self._frame_id = 0
         self._gpu_tex: gpu.types.GPUTexture | None = None
+        self._pixel_buf: np.ndarray | None = None
 
     @staticmethod
     def _get_sync(daemon) -> SceneSynchronizer:
@@ -195,9 +196,13 @@ class CuteNPRRenderEngine(bpy.types.RenderEngine):
                 if "Combined" in offsets:
                     raw_view = daemon.read_aov_view(int(offsets["Combined"]), byte_len)
                     try:
-                        pixels = np.ascontiguousarray(
-                            np.frombuffer(raw_view, dtype="<f4"), dtype=np.float32
-                        ).copy()
+                        n_floats = width * height * 4
+                        buf_arr = getattr(self, "_pixel_buf", None)
+                        if buf_arr is None or buf_arr.size != n_floats:
+                            buf_arr = np.empty(n_floats, dtype=np.float32)
+                            self._pixel_buf = buf_arr
+                        np.copyto(buf_arr, np.frombuffer(raw_view, dtype="<f4"))
+                        pixels = buf_arr
                     finally:
                         raw_view.release()
 
