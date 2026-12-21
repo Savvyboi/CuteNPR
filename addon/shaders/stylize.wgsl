@@ -46,54 +46,136 @@ fn same_surface(c: vec2<i32>, dims: vec2<i32>, center_d: f32) -> bool {
     return abs(nd - center_d) <= max(center_d * 0.15, 0.30);
 }
 
-fn kuwahara_4q(coord: vec2<i32>, dims: vec2<i32>, radius: i32, center_d: f32) -> vec3<f32> {
+fn safe_normalize2(v: vec2<f32>, fallback: vec2<f32>) -> vec2<f32> {
+    let l2 = dot(v, v);
+    return select(fallback, v * inverseSqrt(l2), l2 > 1e-10);
+}
+
+fn load_col_same(c: vec2<i32>, dims: vec2<i32>, center_d: f32, fallback: vec3<f32>) -> vec3<f32> {
+    if !same_surface(c, dims, center_d) {
+        return fallback;
+    }
+    return load_col(c, dims);
+}
+
+// Compute contour-following tangent & anisotropy via a surface-safe luminance structure tensor.
+fn compute_brush_frame(
+    coord: vec2<i32>,
+    dims: vec2<i32>,
+    center_d: f32,
+    center_col: vec3<f32>,
+    view_n: vec3<f32>,
+) -> vec4<f32> {
+    let luma_w = vec3<f32>(0.299, 0.587, 0.114);
+    let l_tl = dot(load_col_same(coord + vec2<i32>(-1, -1), dims, center_d, center_col), luma_w);
+    let l_t  = dot(load_col_same(coord + vec2<i32>( 0, -1), dims, center_d, center_col), luma_w);
+    let l_tr = dot(load_col_same(coord + vec2<i32>( 1, -1), dims, center_d, center_col), luma_w);
+    let l_l  = dot(load_col_same(coord + vec2<i32>(-1,  0), dims, center_d, center_col), luma_w);
+    let l_r  = dot(load_col_same(coord + vec2<i32>( 1,  0), dims, center_d, center_col), luma_w);
+    let l_bl = dot(load_col_same(coord + vec2<i32>(-1,  1), dims, center_d, center_col), luma_w);
+    let l_b  = dot(load_col_same(coord + vec2<i32>( 0,  1), dims, center_d, center_col), luma_w);
+    let l_br = dot(load_col_same(coord + vec2<i32>( 1,  1), dims, center_d, center_col), luma_w);
+
+    let gx = (l_tr + 2.0 * l_r + l_br) - (l_tl + 2.0 * l_l + l_bl);
+    let gy = (l_bl + 2.0 * l_b + l_br) - (l_tl + 2.0 * l_t + l_tr);
+    let e_xx = gx * gx;
+    let f_xy = gx * gy;
+    let g_yy = gy * gy;
+
+    let disc = sqrt(max((e_xx - g_yy) * (e_xx - g_yy) + 4.0 * f_xy * f_xy, 0.0));
+    let l1 = 0.5 * (e_xx + g_yy + disc);
+    let l2 = 0.5 * (e_xx + g_yy - disc);
+    let energy = l1 + l2;
+    let aniso = select(0.0, (l1 - l2) / energy, energy > 1e-6);
+
+    let phi_grad = 0.5 * atan2(2.0 * f_xy, e_xx - g_yy) + 1.5707963;
+    let t_grad = vec2<f32>(cos(phi_grad), sin(phi_grad));
+    let t_norm = safe_normalize2(vec2<f32>(-view_n.y, view_n.x), vec2<f32>(1.0, 0.0));
+    let grad_conf = smoothstep(0.0004, 0.012, energy);
+    let t_dir = safe_normalize2(mix(t_norm, t_grad, grad_conf), vec2<f32>(1.0, 0.0));
+    let eff_aniso = clamp(mix(0.30, aniso, grad_conf), 0.15, 0.85);
+    return vec4<f32>(t_dir.x, t_dir.y, eff_aniso, 0.0);
+}
+
+// Single-pass depth-aware 8-sector elliptical Anisotropic Kuwahara filter.
+fn kuwahara_anisotropic(
+    coord: vec2<i32>,
+    dims: vec2<i32>,
+    radius: i32,
+    center_d: f32,
+    center_col: vec3<f32>,
+    frame: vec4<f32>,
+) -> vec3<f32> {
     let r = clamp(radius, 1, 5);
-    let center_col = load_col(coord, dims);
-    var mean = array<vec3<f32>, 4>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
-    var sq = array<vec3<f32>, 4>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
-    var w = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-    let max_count = f32((r + 1) * (r + 1));
+    let cos_p = frame.x;
+    let sin_p = frame.y;
+    let aniso = frame.z;
+    let major_r = f32(r) * (1.0 + aniso);
+    let minor_r = max(1.0, f32(r) / (1.0 + aniso));
 
-    for (var dy: i32 = 0; dy <= r; dy = dy + 1) {
-        for (var dx: i32 = 0; dx <= r; dx = dx + 1) {
-            let p0 = coord + vec2<i32>(-dx, -dy);
-            if same_surface(p0, dims, center_d) {
-                let c0 = load_col(p0, dims);
-                mean[0] += c0; sq[0] += c0 * c0; w[0] += 1.0;
+    var mean = array<vec3<f32>, 8>(
+        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
+        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
+    );
+    var sq = array<vec3<f32>, 8>(
+        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
+        vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
+    );
+    var wsum = array<f32, 8>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+    for (var dy: i32 = -r; dy <= r; dy = dy + 1) {
+        for (var dx: i32 = -r; dx <= r; dx = dx + 1) {
+            let fdx = f32(dx);
+            let fdy = f32(dy);
+            let tx = fdx * cos_p + fdy * sin_p;
+            let ty = -fdx * sin_p + fdy * cos_p;
+            let sx = tx / major_r;
+            let sy = ty / minor_r;
+            let r2 = sx * sx + sy * sy;
+            if r2 > 1.0 {
+                continue;
             }
-            let p1 = coord + vec2<i32>(dx, -dy);
-            if same_surface(p1, dims, center_d) {
-                let c1 = load_col(p1, dims);
-                mean[1] += c1; sq[1] += c1 * c1; w[1] += 1.0;
+            let p = coord + vec2<i32>(dx, dy);
+            if !same_surface(p, dims, center_d) {
+                continue;
             }
-            let p2 = coord + vec2<i32>(-dx, dy);
-            if same_surface(p2, dims, center_d) {
-                let c2 = load_col(p2, dims);
-                mean[2] += c2; sq[2] += c2 * c2; w[2] += 1.0;
-            }
-            let p3 = coord + vec2<i32>(dx, dy);
-            if same_surface(p3, dims, center_d) {
-                let c3 = load_col(p3, dims);
-                mean[3] += c3; sq[3] += c3 * c3; w[3] += 1.0;
-            }
+            let col = load_col(p, dims);
+            let col2 = col * col;
+            let gw = exp(-1.6 * r2);
+
+            let ang = atan2(sy, sx) + 3.14159265;
+            let s0 = clamp(i32(floor(ang * 1.27323954)), 0, 7);
+            let s_prev = (s0 + 7) & 7;
+            let s_next = (s0 + 1) & 7;
+            let ow = gw * 0.28;
+
+            mean[s0] += col * gw;
+            sq[s0] += col2 * gw;
+            wsum[s0] += gw;
+
+            mean[s_prev] += col * ow;
+            sq[s_prev] += col2 * ow;
+            wsum[s_prev] += ow;
+
+            mean[s_next] += col * ow;
+            sq[s_next] += col2 * ow;
+            wsum[s_next] += ow;
         }
     }
 
-    var best_col = center_col;
-    var best_var = 1e9;
-    for (var q: i32 = 0; q < 4; q = q + 1) {
-        if w[q] < 1.0 {
-            continue;
-        }
-        let m = mean[q] / w[q];
-        let v = max(sq[q] / w[q] - m * m, vec3<f32>(0.0));
-        let variance = v.r + v.g + v.b + (max_count - w[q]) * 0.0005;
-        if variance < best_var {
-            best_var = variance;
-            best_col = m;
+    var final_num = vec3<f32>(0.0);
+    var final_den = 0.0;
+    for (var s: i32 = 0; s < 8; s = s + 1) {
+        if wsum[s] > 1e-4 {
+            let m = mean[s] / wsum[s];
+            let v = max(sq[s] / wsum[s] - m * m, vec3<f32>(0.0));
+            let std_dev = sqrt(v.r + v.g + v.b);
+            let sw = pow(1.0 / (1.0 + 16.0 * std_dev), 4.0) * min(wsum[s], 1.5);
+            final_num += m * sw;
+            final_den += sw;
         }
     }
-    return best_col;
+    return select(center_col, final_num / final_den, final_den > 1e-5);
 }
 
 @fragment
@@ -107,8 +189,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if params.mode == 1u && rev_z > 0.00001 {
         let center_uv = (vec2<f32>(coord) + 0.5) / vec2<f32>(dims);
         let center_d = linearize_view_depth(center_uv, rev_z, cam.inv_proj);
-        let k_col = kuwahara_4q(coord, dims, i32(round(params.radius)), center_d);
-        let grain = (hash21(vec2<f32>(coord) * 0.75) - 0.5) * 0.04;
+        let view_n = safe_normalize(textureLoad(g_normal, coord, 0).xyz, vec3<f32>(0.0, 0.0, 1.0));
+        let frame = compute_brush_frame(coord, dims, center_d, base.rgb, view_n);
+        let k_col = kuwahara_anisotropic(coord, dims, i32(round(params.radius)), center_d, base.rgb, frame);
+        let fc = vec2<f32>(coord);
+        let u_b = fc.x * frame.x + fc.y * frame.y;
+        let v_b = -fc.x * frame.y + fc.y * frame.x;
+        let grain = (hash21(vec2<f32>(floor(u_b * 0.25), floor(v_b * 0.9))) - 0.5) * 0.035;
         rgb = mix(rgb, k_col, params.strength) * params.paper_tint.rgb + grain;
     } else if params.mode == 2u && rev_z > 0.00001 {
         let view_pos = reconstruct_view_pos(in.uv, rev_z, cam.inv_proj);
