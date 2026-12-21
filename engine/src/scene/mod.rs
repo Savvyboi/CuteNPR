@@ -51,6 +51,7 @@ pub struct GpuMesh {
 
 pub struct GpuTexture {
     pub hash: u64,
+    pub is_srgb: bool,
     #[allow(dead_code)]
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
@@ -100,6 +101,9 @@ pub struct MaterialEntry {
     pub gpu: MaterialGpu,
     pub alpha_mode: AlphaMode,
     pub texture_id: Option<u64>,
+    pub normal_texture_id: Option<u64>,
+    pub roughness_texture_id: Option<u64>,
+    pub metallic_texture_id: Option<u64>,
     #[allow(dead_code)]
     pub custom_wgsl_path: Option<String>,
 }
@@ -144,6 +148,8 @@ pub struct SceneState {
     pub light_gpu_list: Vec<LightGpu>,
     pub camera: CameraState,
     pub default_white_tex: GpuTexture,
+    pub default_linear_white_tex: GpuTexture,
+    pub default_flat_normal_tex: GpuTexture,
     pub default_sampler: wgpu::Sampler,
     pub camera_buffer: wgpu::Buffer,
     pub material_buffer: wgpu::Buffer,
@@ -156,40 +162,66 @@ pub struct SceneState {
 
 impl SceneState {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let white_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("default_white_tex"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &white_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[255u8, 255, 255, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
+        let make_1x1 = |label: &str, format: wgpu::TextureFormat, rgba: [u8; 4], is_srgb: bool| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            GpuTexture {
+                hash: 0,
+                is_srgb,
+                texture: tex,
+                view,
+            }
+        };
+        let default_white_tex = make_1x1(
+            "default_white_tex",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            [255, 255, 255, 255],
+            true,
         );
-        let white_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let default_linear_white_tex = make_1x1(
+            "default_linear_white_tex",
+            wgpu::TextureFormat::Rgba8Unorm,
+            [255, 255, 255, 255],
+            false,
+        );
+        let default_flat_normal_tex = make_1x1(
+            "default_flat_normal_tex",
+            wgpu::TextureFormat::Rgba8Unorm,
+            [128, 128, 255, 255],
+            false,
+        );
 
         let default_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("default_sampler"),
@@ -240,11 +272,9 @@ impl SceneState {
             lights: Vec::new(),
             light_gpu_list: Vec::new(),
             camera,
-            default_white_tex: GpuTexture {
-                hash: 0,
-                texture: white_tex,
-                view: white_view,
-            },
+            default_white_tex,
+            default_linear_white_tex,
+            default_flat_normal_tex,
             default_sampler,
             camera_buffer,
             material_buffer,
@@ -377,9 +407,10 @@ impl SceneState {
         width: u32,
         height: u32,
         rgba8: &[u8],
+        is_srgb: bool,
     ) -> Result<(), String> {
         if let Some(existing) = self.textures.get(&texture_id) {
-            if existing.hash == hash {
+            if existing.hash == hash && existing.is_srgb == is_srgb {
                 return Ok(());
             }
         }
@@ -394,6 +425,11 @@ impl SceneState {
             ));
         }
 
+        let format = if is_srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("scene_texture"),
             size: wgpu::Extent3d {
@@ -404,7 +440,7 @@ impl SceneState {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -429,7 +465,7 @@ impl SceneState {
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.textures
-            .insert(texture_id, GpuTexture { hash, texture, view });
+            .insert(texture_id, GpuTexture { hash, is_srgb, texture, view });
         Ok(())
     }
 
@@ -446,6 +482,10 @@ impl SceneState {
         alpha_mode: AlphaMode,
         alpha_clip_threshold: f32,
         texture_id: Option<u64>,
+        normal_texture_id: Option<u64>,
+        normal_strength: f32,
+        roughness_texture_id: Option<u64>,
+        metallic_texture_id: Option<u64>,
         ramp_params: RampParams,
         custom_wgsl_path: Option<String>,
     ) {
@@ -479,7 +519,16 @@ impl SceneState {
                 mode_f,
                 has_tex,
             ],
-            override_flags: [if ramp_params.use_override { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            override_flags: [
+                if ramp_params.use_override { 1.0 } else { 0.0 },
+                if normal_texture_id.is_some() {
+                    normal_strength.clamp(0.0, 4.0)
+                } else {
+                    0.0
+                },
+                if roughness_texture_id.is_some() { 1.0 } else { 0.0 },
+                if metallic_texture_id.is_some() { 1.0 } else { 0.0 },
+            ],
         };
         self.materials.insert(
             material_id,
@@ -487,6 +536,9 @@ impl SceneState {
                 gpu,
                 alpha_mode,
                 texture_id,
+                normal_texture_id,
+                roughness_texture_id,
+                metallic_texture_id,
                 custom_wgsl_path,
             },
         );
@@ -578,6 +630,39 @@ impl SceneState {
             }
         }
         &self.default_white_tex.view
+    }
+
+    pub fn normal_texture_view_for_material(&self, material_id: u64) -> &wgpu::TextureView {
+        if let Some(mat) = self.materials.get(&material_id) {
+            if let Some(tex_id) = mat.normal_texture_id {
+                if let Some(tex) = self.textures.get(&tex_id) {
+                    return &tex.view;
+                }
+            }
+        }
+        &self.default_flat_normal_tex.view
+    }
+
+    pub fn roughness_texture_view_for_material(&self, material_id: u64) -> &wgpu::TextureView {
+        if let Some(mat) = self.materials.get(&material_id) {
+            if let Some(tex_id) = mat.roughness_texture_id {
+                if let Some(tex) = self.textures.get(&tex_id) {
+                    return &tex.view;
+                }
+            }
+        }
+        &self.default_linear_white_tex.view
+    }
+
+    pub fn metallic_texture_view_for_material(&self, material_id: u64) -> &wgpu::TextureView {
+        if let Some(mat) = self.materials.get(&material_id) {
+            if let Some(tex_id) = mat.metallic_texture_id {
+                if let Some(tex) = self.textures.get(&tex_id) {
+                    return &tex.view;
+                }
+            }
+        }
+        &self.default_linear_white_tex.view
     }
 
     pub fn sync_gpu_buffers(

@@ -23,6 +23,9 @@ pub struct GBufferTargets {
     pub motion: wgpu::Texture,
     pub motion_view: wgpu::TextureView,
     #[allow(dead_code)]
+    pub surface: wgpu::Texture,
+    pub surface_view: wgpu::TextureView,
+    #[allow(dead_code)]
     pub depth: wgpu::Texture,
     pub depth_view: wgpu::TextureView,
     pub width: u32,
@@ -58,6 +61,7 @@ impl GBufferTargets {
         let (normal, normal_view) = make_tex("g_normal", wgpu::TextureFormat::Rgba16Float);
         let (ids, ids_view) = make_tex("g_ids", wgpu::TextureFormat::Rg32Uint);
         let (motion, motion_view) = make_tex("g_motion", wgpu::TextureFormat::Rg16Float);
+        let (surface, surface_view) = make_tex("g_surface", wgpu::TextureFormat::Rg8Unorm);
         let (depth, depth_view) = make_tex("g_depth", wgpu::TextureFormat::Depth32Float);
 
         Self {
@@ -69,6 +73,8 @@ impl GBufferTargets {
             ids_view,
             motion,
             motion_view,
+            surface,
+            surface_view,
             depth,
             depth_view,
             width: w,
@@ -139,6 +145,36 @@ impl GBufferPass {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -178,6 +214,11 @@ impl GBufferPass {
                     }),
                     Some(wgpu::ColorTargetState {
                         format: wgpu::TextureFormat::Rg16Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rg8Unorm,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
@@ -247,6 +288,9 @@ impl GBufferPass {
                 ],
             });
             let tex_view = scene.texture_view_for_material(inst.material_id);
+            let norm_view = scene.normal_texture_view_for_material(inst.material_id);
+            let rough_view = scene.roughness_texture_view_for_material(inst.material_id);
+            let metal_view = scene.metallic_texture_view_for_material(inst.material_id);
             let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("gbuffer_inst_bg"),
                 layout: &self.instance_bgl,
@@ -258,6 +302,18 @@ impl GBufferPass {
                     wgpu::BindGroupEntry {
                         binding: 1,
                         resource: wgpu::BindingResource::Sampler(&scene.default_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(norm_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(rough_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(metal_view),
                     },
                 ],
             });
@@ -327,6 +383,14 @@ impl GBufferPass {
                 }),
                 Some(wgpu::RenderPassColorAttachment {
                     view: &targets.motion_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.surface_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),

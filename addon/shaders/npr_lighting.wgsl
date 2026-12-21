@@ -23,6 +23,7 @@ struct LightingParams {
 @group(0) @binding(7) var g_depth: texture_depth_2d;
 @group(0) @binding(8) var shadow_atlas: texture_depth_2d;
 @group(0) @binding(9) var shadow_cmp_sampler: sampler_comparison;
+@group(0) @binding(10) var g_surface: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -103,6 +104,9 @@ fn fs_main(in: VsOut) -> LightOut {
     let normal_curv = textureLoad(g_normal, coord, 0);
     let view_n = safe_normalize(normal_curv.xyz, vec3<f32>(0.0, 0.0, 1.0));
     let ids = textureLoad(g_ids, coord, 0);
+    let surf = textureLoad(g_surface, coord, 0);
+    let rough = clamp(surf.x, 0.04, 1.0);
+    let metal = clamp(surf.y, 0.0, 1.0);
 
     let view_pos = reconstruct_view_pos(in.uv, rev_z, cam.inv_proj);
     let inv_view = transpose(mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz));
@@ -179,7 +183,6 @@ fn fs_main(in: VsOut) -> LightOut {
         let l_dir_view = safe_normalize((cam.view * vec4<f32>(l_dir_world, 0.0)).xyz, view_dir);
         let h_view = safe_normalize(l_dir_view + view_dir, view_dir);
         let ndoth = max(dot(view_n, h_view), 0.0);
-        let rough = clamp(mat.surface_params.x, 0.04, 1.0);
         let gloss = 1.0 - rough;
         let spec_pow = mix(6.0, 96.0, gloss * gloss);
         let raw_spec = pow(ndoth, spec_pow);
@@ -187,7 +190,7 @@ fn fs_main(in: VsOut) -> LightOut {
         let spec_edge = mix(0.02, 0.22, rough);
         let spec_step = smoothstep(spec_thresh - spec_edge, spec_thresh + spec_edge, raw_spec);
         let spec_energy = mix(0.03, 2.25, gloss * gloss);
-        let spec_col = mix(vec3<f32>(1.0), albedo, mat.surface_params.y);
+        let spec_col = mix(vec3<f32>(1.0), albedo, metal);
         spec_accum = spec_accum + lit_col * spec_col * spec_step * spec_energy * mat.npr_params.w * params.specular_boost * combined_vis;
     }
 

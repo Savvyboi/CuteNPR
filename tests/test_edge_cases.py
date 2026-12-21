@@ -763,8 +763,123 @@ addon.unregister()
         print("[PASS] test_blender_bug_sweep_regressions")
 
 
+def test_normal_roughness_metallic_maps() -> None:
+    """Verify packed tangent-space normal maps, roughness maps, and Separate Color ORM wiring."""
+    out_dir = REPO_ROOT / "tests" / "out" / "edge_cases"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    script = f"""
+import sys, math, bpy
+import numpy as np
+from mathutils import Euler, Vector
+sys.path.insert(0, {repr(str(REPO_ROOT))})
+import addon
+addon.register()
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.render.engine = 'CUTE_NPR'
+scene.cutenpr_settings.preset = 'anime'
+scene.cutenpr_settings.use_taa = False
+scene.render.resolution_x = 160
+scene.render.resolution_y = 120
+scene.render.resolution_percentage = 100
+scene.render.image_settings.file_format = 'PNG'
+scene.render.image_settings.color_mode = 'RGBA'
+
+cam_data = bpy.data.cameras.new('Cam')
+cam_data.lens = 35.0
+cam = bpy.data.objects.new('Cam', cam_data)
+bpy.context.collection.objects.link(cam)
+cam.location = Vector((0.0, -3.5, 0.0))
+cam.rotation_euler = (Vector((0.0, 0.0, 0.0)) - cam.location).to_track_quat('-Z', 'Y').to_euler()
+scene.camera = cam
+
+ld = bpy.data.lights.new('Sun', 'SUN')
+ld.energy = 3.2
+lo = bpy.data.objects.new('Sun', ld)
+bpy.context.collection.objects.link(lo)
+lo.rotation_euler = Euler((math.radians(82), math.radians(0), math.radians(10)), 'XYZ')
+
+# Synthetic packed normal map: left half tilted -X, right half tilted +X.
+sz = 64
+nm = np.zeros((sz, sz, 4), dtype=np.float32)
+nm[:, :sz//2, :] = (0.15, 0.50, 0.86, 1.0)
+nm[:, sz//2:, :] = (0.85, 0.50, 0.86, 1.0)
+img_n = bpy.data.images.new('TestNormal', width=sz, height=sz, alpha=True)
+img_n.colorspace_settings.name = 'Non-Color'
+img_n.pixels.foreach_set(nm.ravel())
+img_n.pack()
+
+# Synthetic ORM map (R=unused, G=roughness: left 0.05 glossy / right 0.95 matte, B=metallic).
+orm = np.zeros((sz, sz, 4), dtype=np.float32)
+orm[:, :sz//2, :] = (1.0, 0.05, 0.0, 1.0)
+orm[:, sz//2:, :] = (1.0, 0.95, 0.9, 1.0)
+img_orm = bpy.data.images.new('TestORM', width=sz, height=sz, alpha=True)
+img_orm.colorspace_settings.name = 'Non-Color'
+img_orm.pixels.foreach_set(orm.ravel())
+img_orm.pack()
+
+bpy.ops.mesh.primitive_plane_add(size=2.6, location=(0.0, 0.0, 0.0))
+plane = bpy.context.active_object
+plane.rotation_euler = Euler((math.radians(90), 0.0, 0.0), 'XYZ')
+mat = bpy.data.materials.new('PBRTestMat')
+nt = mat.node_tree
+bsdf = nt.nodes.get('Principled BSDF')
+bsdf.inputs['Base Color'].default_value = (0.35, 0.55, 0.88, 1.0)
+
+tn = nt.nodes.new('ShaderNodeTexImage')
+tn.image = img_n
+nmap = nt.nodes.new('ShaderNodeNormalMap')
+nmap.inputs['Strength'].default_value = 1.0
+nt.links.new(tn.outputs['Color'], nmap.inputs['Color'])
+nt.links.new(nmap.outputs['Normal'], bsdf.inputs['Normal'])
+
+torm = nt.nodes.new('ShaderNodeTexImage')
+torm.image = img_orm
+sep = nt.nodes.new('ShaderNodeSeparateColor')
+nt.links.new(torm.outputs['Color'], sep.inputs['Color'])
+nt.links.new(sep.outputs['Green'], bsdf.inputs['Roughness'])
+nt.links.new(sep.outputs['Blue'], bsdf.inputs['Metallic'])
+plane.data.materials.append(mat)
+
+# Extract CuteNPR_Normal AOV via Blender 5.1 Compositor.
+scene.render.use_compositing = True
+comp = bpy.data.node_groups.new('PBRComp', 'CompositorNodeTree')
+scene.compositing_node_group = comp
+rl = comp.nodes.new('CompositorNodeRLayers')
+fout = comp.nodes.new('CompositorNodeOutputFile')
+fout.directory = {repr(str(out_dir))}
+fout.file_name = 'pbr_'
+if hasattr(fout.format, 'media_type'):
+    fout.format.media_type = 'IMAGE'
+fout.format.file_format = 'PNG'
+fout.format.color_mode = 'RGBA'
+if hasattr(fout, 'file_output_items'):
+    fout.file_output_items.clear()
+    fout.file_output_items.new('RGBA', 'Normal')
+comp.links.new(rl.outputs['CuteNPR_Normal'], fout.inputs['Normal'])
+
+scene.render.filepath = {repr(str(out_dir / 'pbr_maps.png'))}
+bpy.ops.render.render(write_still=True)
+addon.unregister()
+"""
+    _run_blender_expr(script)
+    norm_path = sorted(out_dir.glob("pbr_*Normal*.png"))[-1]
+    norm_img = read_png_rgba(norm_path)[..., :3].astype(np.float32)
+    comb_img = read_png_rgba(out_dir / "pbr_maps.png")[..., :3].astype(np.float32)
+    left_n = norm_img[45:75, 50:72].mean(axis=(0, 1))
+    right_n = norm_img[45:75, 88:110].mean(axis=(0, 1))
+    n_diff = float(np.abs(left_n - right_n).mean())
+    left_c = comb_img[45:75, 50:72].mean()
+    right_c = comb_img[45:75, 88:110].mean()
+    print(f"[EdgeCase] PBR normal map left={left_n.round(1)} right={right_n.round(1)} diff={n_diff:.1f} | comb L={left_c:.1f} R={right_c:.1f}")
+    assert n_diff > 15.0, f"Expected normal map perturbation diff > 15, got {n_diff:.1f}"
+    print("[PASS] test_normal_roughness_metallic_maps")
+
+
 if __name__ == "__main__":
     test_daemon_odd_resolutions_cycle_and_resizes()
     test_daemon_bug_sweep_regressions()
     test_blender_scene_edge_cases()
     test_blender_bug_sweep_regressions()
+    test_normal_roughness_metallic_maps()

@@ -367,12 +367,40 @@ class SceneSynchronizer:
         tex_id = None
         img = extracted.pop("image", None)
         if img is not None:
-            tex_id = self._sync_image_texture(daemon, img)
+            tex_id = self._sync_image_texture(daemon, img, is_srgb=True, channel=None)
+
+        norm_img = extracted.pop("normal_image", None)
+        norm_strength = float(extracted.pop("normal_strength", 1.0))
+        norm_tex_id = (
+            self._sync_image_texture(daemon, norm_img, is_srgb=False, channel=None)
+            if norm_img is not None
+            else None
+        )
+
+        rough_img = extracted.pop("roughness_image", None)
+        rough_ch = extracted.pop("roughness_channel", None)
+        rough_tex_id = (
+            self._sync_image_texture(daemon, rough_img, is_srgb=False, channel=rough_ch)
+            if rough_img is not None
+            else None
+        )
+
+        metal_img = extracted.pop("metallic_image", None)
+        metal_ch = extracted.pop("metallic_channel", None)
+        metal_tex_id = (
+            self._sync_image_texture(daemon, metal_img, is_srgb=False, channel=metal_ch)
+            if metal_img is not None
+            else None
+        )
 
         payload = {
             "type": "UpdateMaterial",
             "material_id": mat_id,
             "texture_id": tex_id,
+            "normal_texture_id": norm_tex_id,
+            "normal_strength": norm_strength,
+            "roughness_texture_id": rough_tex_id,
+            "metallic_texture_id": metal_tex_id,
             **extracted,
         }
         digest = hashlib.blake2b(repr(payload).encode("utf-8"), digest_size=16).digest()
@@ -380,7 +408,13 @@ class SceneSynchronizer:
             daemon.request(payload)
             self._material_hashes[mat_id] = digest
 
-    def _sync_image_texture(self, daemon: CuteNPRDaemonClient, image) -> int | None:
+    def _sync_image_texture(
+        self,
+        daemon: CuteNPRDaemonClient,
+        image,
+        is_srgb: bool = True,
+        channel: int | None = None,
+    ) -> int | None:
         if not getattr(image, "has_data", True):
             try:
                 image.update()
@@ -389,7 +423,13 @@ class SceneSynchronizer:
         w, h = int(image.size[0]), int(image.size[1])
         if w <= 0 or h <= 0:
             return None
-        tex_id = int(image.as_pointer()) & 0x7FFFFFFFFFFFFFFF
+        base_id = int(image.as_pointer()) & 0x7FFFFFFFFFFFFFFF
+        if is_srgb and channel is None:
+            tex_id = base_id
+        else:
+            ch_salt = 0 if channel is None else ((channel + 1) * 0x9E3779B97F4A7C15)
+            sr_salt = 0 if is_srgb else 0x517CC1B727220A95
+            tex_id = (base_id ^ sr_salt ^ ch_salt) & 0x7FFFFFFFFFFFFFFF
         channels = int(getattr(image, "channels", 4) or 4)
         n_expected = w * h * channels
         n_actual = len(image.pixels)
@@ -408,10 +448,14 @@ class SceneSynchronizer:
         else:
             return None
 
+        if channel is not None and 0 <= channel < 4:
+            ch = arr[..., channel : channel + 1]
+            arr = np.concatenate([ch, ch, ch, np.ones((h, w, 1), dtype=np.float32)], axis=2)
+
         # Blender Image.pixels is bottom-up; flip vertically to standard top-down GPU texture.
         rgba_u8 = np.clip(np.flipud(arr) * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
         raw_bytes = np.ascontiguousarray(rgba_u8).tobytes()
-        tex_hash = _fast_hash64(raw_bytes) ^ ((w << 16) | h)
+        tex_hash = _fast_hash64(raw_bytes) ^ ((w << 16) | h) ^ (0 if is_srgb else 1)
         if self._texture_hashes.get(tex_id) != tex_hash:
             daemon.request(
                 {
@@ -421,6 +465,7 @@ class SceneSynchronizer:
                     "width": w,
                     "height": h,
                     "rgba8": raw_bytes,
+                    "is_srgb": bool(is_srgb),
                 }
             )
             self._texture_hashes[tex_id] = tex_hash
@@ -437,6 +482,12 @@ class SceneSynchronizer:
         alpha_mode = "opaque"
         alpha_clip_threshold = 0.5
         image = None
+        normal_image = None
+        normal_strength = 1.0
+        roughness_image = None
+        roughness_channel = None
+        metallic_image = None
+        metallic_channel = None
 
         if mat is not None:
             dc = getattr(mat, "diffuse_color", (0.8, 0.8, 0.8, 1.0))
@@ -463,9 +514,16 @@ class SceneSynchronizer:
                         r_inp = shader_node.inputs.get("Roughness")
                         if r_inp is not None:
                             roughness = float(r_inp.default_value)
+                            if r_inp.is_linked:
+                                roughness_image, roughness_channel = self._trace_scalar_texture_input(r_inp)
                         m_inp = shader_node.inputs.get("Metallic")
                         if m_inp is not None:
                             metallic = float(m_inp.default_value)
+                            if m_inp.is_linked:
+                                metallic_image, metallic_channel = self._trace_scalar_texture_input(m_inp)
+                        n_inp = shader_node.inputs.get("Normal")
+                        if n_inp is not None and n_inp.is_linked:
+                            normal_image, normal_strength = self._trace_normal_input(n_inp)
                         a_inp = shader_node.inputs.get("Alpha")
                         if a_inp is not None:
                             alpha = float(a_inp.default_value)
@@ -562,6 +620,12 @@ class SceneSynchronizer:
             "ramp_params": ramp_params,
             "custom_wgsl_path": custom_wgsl_path,
             "image": image,
+            "normal_image": normal_image,
+            "normal_strength": normal_strength,
+            "roughness_image": roughness_image,
+            "roughness_channel": roughness_channel,
+            "metallic_image": metallic_image,
+            "metallic_channel": metallic_channel,
         }
 
     def _find_primary_shader_node(self, node_tree) -> tuple[Any, bool, Any]:
@@ -607,6 +671,47 @@ class SceneSynchronizer:
                 return self._unwrap_mix_shader(fallback, depth + 1)
             return None, False, None
         return node, False, None
+
+    def _trace_scalar_texture_input(self, socket, depth: int = 0) -> tuple[Any, int | None]:
+        if socket is None or not socket.is_linked or depth > 6:
+            return None, None
+        link = socket.links[0]
+        node = link.from_node
+        if node.type == "TEX_IMAGE":
+            return getattr(node, "image", None), 0
+        if node.type in {"SEPARATE_COLOR", "SEPRGB", "SEPXYZ"}:
+            out_name = link.from_socket.name.lower()
+            ch_map = {"red": 0, "r": 0, "x": 0, "green": 1, "g": 1, "y": 1, "blue": 2, "b": 2, "z": 2}
+            ch = ch_map.get(out_name, 0)
+            for inp in node.inputs:
+                if inp.is_linked:
+                    img, _ = self._trace_scalar_texture_input(inp, depth + 1)
+                    if img is not None:
+                        return img, ch
+            return None, None
+        if node.type in {"INVERT", "MAP_RANGE", "VALTORGB", "MATH", "GAMMA", "CLAMP"}:
+            for inp in node.inputs:
+                if inp.is_linked:
+                    img, ch = self._trace_scalar_texture_input(inp, depth + 1)
+                    if img is not None:
+                        return img, ch
+        return None, None
+
+    def _trace_normal_input(self, socket, depth: int = 0) -> tuple[Any, float]:
+        if socket is None or not socket.is_linked or depth > 6:
+            return None, 1.0
+        node = socket.links[0].from_node
+        if node.type == "NORMAL_MAP":
+            s_inp = node.inputs.get("Strength")
+            strength = float(s_inp.default_value) if s_inp is not None else 1.0
+            c_inp = node.inputs.get("Color")
+            if c_inp is not None and c_inp.is_linked:
+                _, img = self._trace_color_input(c_inp, depth + 1)
+                return img, strength
+            return None, strength
+        if node.type == "TEX_IMAGE":
+            return getattr(node, "image", None), 1.0
+        return None, 1.0
 
     def _trace_color_input(self, socket, depth: int = 0) -> tuple[list[float] | None, Any]:
         if socket is None:

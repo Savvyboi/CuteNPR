@@ -101,6 +101,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_one() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClientMessage {
@@ -131,6 +135,8 @@ pub enum ClientMessage {
         height: u32,
         #[serde(with = "serde_bytes")]
         rgba8: Vec<u8>,
+        #[serde(default = "default_true")]
+        is_srgb: bool,
     },
     UpdateInstances {
         instances: Vec<InstanceData>,
@@ -148,6 +154,14 @@ pub enum ClientMessage {
         #[serde(default = "default_alpha_clip")]
         alpha_clip_threshold: f32,
         texture_id: Option<u64>,
+        #[serde(default)]
+        normal_texture_id: Option<u64>,
+        #[serde(default = "default_one")]
+        normal_strength: f32,
+        #[serde(default)]
+        roughness_texture_id: Option<u64>,
+        #[serde(default)]
+        metallic_texture_id: Option<u64>,
         #[serde(default)]
         ramp_params: RampParams,
         #[serde(default)]
@@ -417,6 +431,73 @@ mod tests {
                 assert_eq!(target_slot, 0);
                 assert_eq!(requested_aovs, vec!["Combined"]);
                 assert!(reset_history);
+            }
+            other => panic!("Unexpected message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_texture_and_material_legacy_and_pbr_maps_decode() {
+        let legacy_mat = serde_json::json!({
+            "type": "UpdateMaterial",
+            "material_id": 1,
+            "base_color": [1.0, 1.0, 1.0, 1.0],
+            "emission_color": [0.0, 0.0, 0.0],
+            "emission_strength": 0.0,
+            "roughness": 0.5,
+            "metallic": 0.0,
+            "alpha": 1.0,
+            "texture_id": null
+        });
+        let enc = rmp_serde::to_vec_named(&legacy_mat).unwrap();
+        let mut framed = (enc.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(&enc);
+        match read_frame(&mut Cursor::new(framed)).unwrap().unwrap() {
+            ClientMessage::UpdateMaterial {
+                normal_texture_id,
+                normal_strength,
+                roughness_texture_id,
+                metallic_texture_id,
+                ..
+            } => {
+                assert_eq!(normal_texture_id, None);
+                assert!((normal_strength - 1.0).abs() < 1e-6);
+                assert_eq!(roughness_texture_id, None);
+                assert_eq!(metallic_texture_id, None);
+            }
+            other => panic!("Unexpected message: {other:?}"),
+        }
+
+        let pbr_mat = serde_json::json!({
+            "type": "UpdateMaterial",
+            "material_id": 2,
+            "base_color": [0.5, 0.5, 0.5, 1.0],
+            "emission_color": [0.0, 0.0, 0.0],
+            "emission_strength": 0.0,
+            "roughness": 0.4,
+            "metallic": 0.2,
+            "alpha": 1.0,
+            "texture_id": 10,
+            "normal_texture_id": 11,
+            "normal_strength": 1.5,
+            "roughness_texture_id": 12,
+            "metallic_texture_id": 13
+        });
+        let enc2 = rmp_serde::to_vec_named(&pbr_mat).unwrap();
+        let mut framed2 = (enc2.len() as u32).to_le_bytes().to_vec();
+        framed2.extend_from_slice(&enc2);
+        match read_frame(&mut Cursor::new(framed2)).unwrap().unwrap() {
+            ClientMessage::UpdateMaterial {
+                normal_texture_id,
+                normal_strength,
+                roughness_texture_id,
+                metallic_texture_id,
+                ..
+            } => {
+                assert_eq!(normal_texture_id, Some(11));
+                assert!((normal_strength - 1.5).abs() < 1e-6);
+                assert_eq!(roughness_texture_id, Some(12));
+                assert_eq!(metallic_texture_id, Some(13));
             }
             other => panic!("Unexpected message: {other:?}"),
         }

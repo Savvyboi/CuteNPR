@@ -221,6 +221,7 @@ fn handle_message(
             width,
             height,
             rgba8,
+            is_srgb,
         } => match rt.scene.upsert_texture(
             &rt.gpu.device,
             &rt.gpu.queue,
@@ -229,6 +230,7 @@ fn handle_message(
             width,
             height,
             &rgba8,
+            is_srgb,
         ) {
             Ok(()) => (
                 ServerMessage::Ack {
@@ -267,6 +269,10 @@ fn handle_message(
             alpha_mode,
             alpha_clip_threshold,
             texture_id,
+            normal_texture_id,
+            normal_strength,
+            roughness_texture_id,
+            metallic_texture_id,
             ramp_params,
             custom_wgsl_path,
         } => {
@@ -281,6 +287,10 @@ fn handle_message(
                 alpha_mode,
                 alpha_clip_threshold,
                 texture_id,
+                normal_texture_id,
+                normal_strength,
+                roughness_texture_id,
+                metallic_texture_id,
                 ramp_params,
                 custom_wgsl_path,
             );

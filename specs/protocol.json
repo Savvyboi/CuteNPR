@@ -58,7 +58,8 @@
             "hash": { "type": "integer" },
             "width": { "type": "integer", "minimum": 1 },
             "height": { "type": "integer", "minimum": 1 },
-            "rgba8": { "type": "string", "contentEncoding": "binary" }
+            "rgba8": { "type": "string", "contentEncoding": "binary" },
+            "is_srgb": { "type": "boolean" }
           }
         },
         {
@@ -96,6 +97,10 @@
             "alpha_mode": { "enum": ["opaque", "clip", "blend"] },
             "alpha_clip_threshold": { "type": "number" },
             "texture_id": { "type": ["integer", "null"] },
+            "normal_texture_id": { "type": ["integer", "null"] },
+            "normal_strength": { "type": "number" },
+            "roughness_texture_id": { "type": ["integer", "null"] },
+            "metallic_texture_id": { "type": ["integer", "null"] },
             "ramp_params": {
               "type": "object",
               "required": ["shadow_tint", "rim_color", "rim_threshold", "rim_intensity", "specular_threshold", "specular_intensity", "cel_bands", "cel_smoothness", "outline_color"],
