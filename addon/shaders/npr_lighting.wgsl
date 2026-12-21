@@ -44,18 +44,19 @@ struct LightOut {
     @location(1) shadow_mask: vec4<f32>,
 };
 
-fn sample_shadow_tile(world_pos: vec3<f32>, world_n: vec3<f32>, ndotl: f32, light: LightGpu) -> f32 {
+fn sample_shadow_tile(world_pos: vec3<f32>, world_n: vec3<f32>, ndotl: f32, light: LightGpu, pixel_coord: vec2<f32>) -> f32 {
     let tile_idx = i32(light.extra.z);
     if tile_idx < 0 || light.extra.y < 0.5 || ndotl <= 0.0 {
         return 1.0;
     }
-    let biased_pos = world_pos + world_n * 0.035;
+    let slope = clamp(1.0 - clamp(ndotl, 0.0, 1.0), 0.0, 1.0);
+    let biased_pos = world_pos + world_n * (0.008 + 0.014 * slope);
     let clip = light.light_view_proj * vec4<f32>(biased_pos, 1.0);
     if clip.w <= 1e-5 {
         return 1.0;
     }
     let ndc = clip.xyz / clip.w;
-    if abs(ndc.x) > 0.96 || abs(ndc.y) > 0.96 || ndc.z < 0.0 || ndc.z > 1.0 {
+    if abs(ndc.x) > 0.98 || abs(ndc.y) > 0.98 || ndc.z < 0.0 || ndc.z > 1.0 {
         return 1.0;
     }
     let tile_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -63,17 +64,23 @@ fn sample_shadow_tile(world_pos: vec3<f32>, world_n: vec3<f32>, ndotl: f32, ligh
     let row = f32(tile_idx / 2);
     let atlas_uv = (vec2<f32>(col, row) + tile_uv) * 0.5;
     let texel = 1.0 / 2048.0;
-    let bias = max(0.0045, 0.008 * (1.0 - clamp(ndotl, 0.0, 1.0)));
+    let tile_min = vec2<f32>(col, row) * 0.5 + vec2<f32>(texel * 1.5);
+    let tile_max = (vec2<f32>(col, row) + vec2<f32>(1.0)) * 0.5 - vec2<f32>(texel * 1.5);
+    let bias = 0.0008 + 0.0022 * slope;
     let ref_d = ndc.z - bias;
 
+    // 12-tap rotated Vogel-disk PCF using deterministic Interleaved Gradient Noise.
+    let ign = fract(52.9829189 * fract(dot(pixel_coord, vec2<f32>(0.06711056, 0.00583715))));
+    let rot = ign * 6.2831853;
     var sum = 0.0;
-    for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-        for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-            let off = vec2<f32>(f32(dx), f32(dy)) * texel;
-            sum = sum + textureSampleCompareLevel(shadow_atlas, shadow_cmp_sampler, atlas_uv + off, ref_d);
-        }
+    for (var s: i32 = 0; s < 12; s = s + 1) {
+        let r = sqrt((f32(s) + 0.5) / 12.0) * 1.65 * texel;
+        let theta = f32(s) * 2.39996323 + rot;
+        let off = vec2<f32>(cos(theta), sin(theta)) * r;
+        let uv_tap = clamp(atlas_uv + off, tile_min, tile_max);
+        sum = sum + textureSampleCompareLevel(shadow_atlas, shadow_cmp_sampler, uv_tap, ref_d);
     }
-    return sum / 9.0;
+    return smoothstep(0.10, 0.90, sum / 12.0);
 }
 
 @fragment
@@ -155,7 +162,7 @@ fn fs_main(in: VsOut) -> LightOut {
         );
         let ndotl = dot(world_n, l_dir_world);
         let self_band = cel_ramp(ndotl, bands, smooth_w);
-        let cast_vis = mix(1.0, sample_shadow_tile(world_pos, world_n, ndotl, l), params.cast_shadow_strength);
+        let cast_vis = mix(1.0, sample_shadow_tile(world_pos, world_n, ndotl, l, vec2<f32>(coord)), params.cast_shadow_strength);
         let combined_vis = min(self_band, cast_vis);
 
         let lit_col = l.color_spot_size.rgb * energy_scale * atten;

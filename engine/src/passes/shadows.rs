@@ -91,8 +91,8 @@ impl ShadowsPass {
                 depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 2.0,
+                    constant: 1,
+                    slope_scale: 1.5,
                     clamp: 0.0,
                 },
             }),
@@ -176,6 +176,43 @@ impl ShadowsPass {
         let center = (bmin + bmax) * 0.5;
         let radius = ((bmax - bmin).length() * 0.5).max(3.0);
 
+        // Compute tight AABB over volumetric shadow casters so huge flat floors don't bloat the sun frustum.
+        let mut cmin = Vec3::splat(f32::INFINITY);
+        let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+        for inst in &scene.instances {
+            if scene.material_alpha_mode(inst.material_id) == AlphaMode::Blend {
+                continue;
+            }
+            let Some(mesh) = scene.meshes.get(&inst.mesh_id) else {
+                continue;
+            };
+            if mesh.index_count == 0 {
+                continue;
+            }
+            let mn = Vec3::from_array(mesh.bounds_min);
+            let mx = Vec3::from_array(mesh.bounds_max);
+            let mut imin = Vec3::splat(f32::INFINITY);
+            let mut imax = Vec3::splat(f32::NEG_INFINITY);
+            for &x in &[mn.x, mx.x] {
+                for &y in &[mn.y, mx.y] {
+                    for &z in &[mn.z, mx.z] {
+                        let wp = inst.model.transform_point3(Vec3::new(x, y, z));
+                        imin = imin.min(wp);
+                        imax = imax.max(wp);
+                    }
+                }
+            }
+            if (imax - imin).min_element() > 0.02 {
+                cmin = cmin.min(imin);
+                cmax = cmax.max(imax);
+            }
+        }
+        let caster_bounds = if cmin.x.is_finite() {
+            (cmin, cmax)
+        } else {
+            (bmin, bmax)
+        };
+
         let mut next_tile = 0usize;
         let mut light_gpus = Vec::with_capacity(scene.lights.len());
         let mut shadow_views: Vec<(usize, Mat4)> = Vec::new();
@@ -188,18 +225,7 @@ impl ShadowsPass {
                 match l.kind {
                     LightKind::Sun => {
                         let dir = Vec3::from_array(l.direction).normalize_or(Vec3::NEG_Z);
-                        let eye = center - dir * (radius * 2.5);
-                        let up = if dir.z.abs() > 0.98 { Vec3::Y } else { Vec3::Z };
-                        let view = Mat4::look_at_rh(eye, center, up);
-                        let proj = Mat4::orthographic_rh(
-                            -radius * 1.45,
-                            radius * 1.45,
-                            -radius * 1.45,
-                            radius * 1.45,
-                            0.1,
-                            radius * 6.0,
-                        );
-                        lvp = proj * view;
+                        lvp = compute_sun_light_view_proj(dir, caster_bounds, (bmin, bmax));
                         tile_idx = next_tile as f32;
                         shadow_views.push((next_tile, lvp));
                         next_tile += 1;
@@ -347,5 +373,114 @@ impl ShadowsPass {
                 rpass.draw_indexed(0..mesh.index_count, 0, packed..(packed + 1));
             }
         }
+    }
+}
+
+fn for_each_aabb_corner(bmin: Vec3, bmax: Vec3, mut f: impl FnMut(Vec3)) {
+    for &x in &[bmin.x, bmax.x] {
+        for &y in &[bmin.y, bmax.y] {
+            for &z in &[bmin.z, bmax.z] {
+                f(Vec3::new(x, y, z));
+            }
+        }
+    }
+}
+
+/// Compute a tight, texel-snapped directional light view-projection matrix.
+/// XY bounds tightly wrap padded volumetric casters (avoiding bloat from huge flat floors),
+/// while Z range covers the full scene so distant occluders remain inside [near, far].
+pub fn compute_sun_light_view_proj(
+    dir: Vec3,
+    caster_bounds: (Vec3, Vec3),
+    scene_bounds: (Vec3, Vec3),
+) -> Mat4 {
+    let dir = dir.normalize_or(Vec3::NEG_Z);
+    let up = if dir.z.abs() > 0.98 { Vec3::Y } else { Vec3::Z };
+    let caster_center = (caster_bounds.0 + caster_bounds.1) * 0.5;
+    let init_view = Mat4::look_at_rh(caster_center - dir, caster_center, up);
+
+    let pad_xy = ((caster_bounds.1 - caster_bounds.0).length() * 0.35).clamp(0.8, 3.5);
+    let pad = Vec3::new(pad_xy, pad_xy, 0.5);
+    let s_lo = scene_bounds.0 - Vec3::splat(0.5);
+    let s_hi = scene_bounds.1 + Vec3::splat(0.5);
+    let pmin = (caster_bounds.0 - pad).max(s_lo);
+    let pmax = (caster_bounds.1 + pad).min(s_hi);
+
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+
+    for_each_aabb_corner(pmin, pmax, |corner| {
+        let v = init_view.transform_point3(corner);
+        min_x = min_x.min(v.x);
+        max_x = max_x.max(v.x);
+        min_y = min_y.min(v.y);
+        max_y = max_y.max(v.y);
+        min_z = min_z.min(v.z);
+        max_z = max_z.max(v.z);
+    });
+    for_each_aabb_corner(scene_bounds.0, scene_bounds.1, |corner| {
+        let v = init_view.transform_point3(corner);
+        min_z = min_z.min(v.z);
+        max_z = max_z.max(v.z);
+    });
+
+    let half_extent = ((max_x - min_x).max(max_y - min_y) * 0.5).max(1.5);
+    let texel_world = (half_extent * 2.0) / SHADOW_TILE_SIZE as f32;
+    let cx = (((min_x + max_x) * 0.5) / texel_world).round() * texel_world;
+    let cy = (((min_y + max_y) * 0.5) / texel_world).round() * texel_world;
+
+    // Shift eye backward along -dir so max_z maps cleanly in front of near plane.
+    let eye = caster_center - dir * (1.0 + max_z + 4.0);
+    let view = Mat4::look_at_rh(eye, eye + dir, up);
+    let near = 0.5_f32;
+    let far = (max_z - min_z).max(1.0) + 8.0;
+    let proj = Mat4::orthographic_rh(
+        cx - half_extent,
+        cx + half_extent,
+        cy - half_extent,
+        cy + half_extent,
+        near,
+        far,
+    );
+    proj * view
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sun_frustum_tight_fit_ignores_huge_flat_floor() {
+        let dir = Vec3::new(0.45, 0.55, -0.7).normalize();
+        let casters = (Vec3::new(-2.0, -2.0, 0.0), Vec3::new(2.0, 2.0, 2.2));
+        let scene = (Vec3::new(-8.0, -8.0, 0.0), Vec3::new(8.0, 8.0, 2.2));
+        let lvp = compute_sun_light_view_proj(dir, casters, scene);
+
+        // Every caster corner should sit strictly inside the clip frustum.
+        let mut span_x = 0.0_f32;
+        let mut min_cx = f32::INFINITY;
+        let mut max_cx = f32::NEG_INFINITY;
+        for_each_aabb_corner(casters.0, casters.1, |c| {
+            let p = lvp.project_point3(c);
+            assert!(p.x >= -0.95 && p.x <= 0.95, "caster x out of bounds: {}", p.x);
+            assert!(p.y >= -0.95 && p.y <= 0.95, "caster y out of bounds: {}", p.y);
+            assert!(p.z >= 0.0 && p.z <= 1.0, "caster z out of bounds: {}", p.z);
+            min_cx = min_cx.min(p.x);
+            max_cx = max_cx.max(p.x);
+        });
+        span_x = span_x.max(max_cx - min_cx);
+        // Tight fit means casters span a healthy fraction of the frustum (unlike old radius*1.45 bloat).
+        assert!(span_x > 0.35, "frustum too loose: caster NDC span_x={}", span_x);
+
+        // Verify ortho XY half-extent from inverse projection scale (< 8.0 vs old > 16.0).
+        let inv = lvp.inverse();
+        let p_left = inv.project_point3(Vec3::new(-1.0, 0.0, 0.5));
+        let p_right = inv.project_point3(Vec3::new(1.0, 0.0, 0.5));
+        let half_ext = p_left.distance(p_right) * 0.5;
+        assert!(half_ext < 8.0, "expected tight half-extent < 8.0, got {}", half_ext);
     }
 }
