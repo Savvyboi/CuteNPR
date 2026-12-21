@@ -38,6 +38,7 @@ class CuteNPRSceneSettings(bpy.types.PropertyGroup):
             ("anime", "Anime Cel", "Crisp cel shading with fine dark outlines"),
             ("ink", "Ink & Hatch", "High-contrast ink shadows with cross-hatching"),
             ("painterly", "Painterly", "Kuwahara brush strokes with warm paper finish"),
+            ("halftone", "Halftone Manga", "Rotated comic screentone dots with bold ink outlines"),
             ("custom", "Custom Node Graph", "Evaluate a CuteNPR Render Graph node tree"),
         ],
         default="anime",

@@ -160,8 +160,8 @@ scene.render.filepath = {repr(str(img_dir / 'lookdev_anime.png'))}
 bpy.ops.render.render(write_still=True)
 scene.render.use_compositing = False
 
-# 2. Ink & Painterly presets
-for preset in ('ink', 'painterly'):
+# 2. Ink, Painterly & Halftone presets
+for preset in ('ink', 'painterly', 'halftone'):
     scene.cutenpr_settings.preset = preset
     scene.render.filepath = {repr(str(img_dir))} + f'/lookdev_{{preset}}.png'
     bpy.ops.render.render(write_still=True)
@@ -357,6 +357,7 @@ addon.unregister()
         ("lookdev_anime", "Anime Cel", "Preset · Studio"),
         ("lookdev_ink", "Ink & Hatch", "Preset · Studio"),
         ("lookdev_painterly", "Painterly", "Preset · Studio"),
+        ("lookdev_halftone", "Halftone Manga", "Preset · Studio"),
         ("lookdev_custom_wgsl", "Custom WGSL", "Toon Rim & Hatch"),
         ("lookdev_cycles_ref", "Cycles Reference", f"CPU · {cycles_samples} spp"),
         ("suzanne_anime", "Suzanne Anime", "Classic · 320x240"),
@@ -386,6 +387,7 @@ addon.unregister()
     for a, b, label in [
         ("lookdev_anime", "lookdev_ink", "Anime vs Ink & Hatch"),
         ("lookdev_anime", "lookdev_painterly", "Anime vs Painterly"),
+        ("lookdev_anime", "lookdev_halftone", "Anime vs Halftone"),
         ("lookdev_ink", "lookdev_painterly", "Ink vs Painterly"),
     ]:
         comp = add_comparison(f"pair_{a}_{b}", f"Lookdev: {label}", a, b, f"diff_{a}_vs_{b}.png", gain=4.0)
@@ -468,6 +470,7 @@ addon.unregister()
         ("lookdev_anime", LOOKDEV_GOLDEN_DIR / "lookdev_anime.png", True),
         ("lookdev_ink", LOOKDEV_GOLDEN_DIR / "lookdev_ink.png", True),
         ("lookdev_painterly", LOOKDEV_GOLDEN_DIR / "lookdev_painterly.png", True),
+        ("lookdev_halftone", LOOKDEV_GOLDEN_DIR / "lookdev_halftone.png", True),
         ("lookdev_custom_wgsl", LOOKDEV_GOLDEN_DIR / "lookdev_custom_wgsl.png", True),
         ("suzanne_anime", GOLDEN_DIR / "suzanne_anime.png", False),
         ("suzanne_ink", GOLDEN_DIR / "suzanne_ink.png", False),

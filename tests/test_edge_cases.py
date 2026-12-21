@@ -877,9 +877,60 @@ addon.unregister()
     print("[PASS] test_normal_roughness_metallic_maps")
 
 
+def test_halftone_and_custom_wgsl_nodes() -> None:
+    """Verify Halftone Manga preset and Watercolor Wash + Stylized Bloom custom WGSL nodes."""
+    out_dir = REPO_ROOT / "tests" / "out" / "edge_cases"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    script = f"""
+import sys, bpy
+sys.path.insert(0, {repr(str(REPO_ROOT))})
+import addon
+addon.register()
+
+bpy.ops.wm.open_mainfile(filepath={repr(str(REPO_ROOT / 'tests' / 'scenes' / 'suzanne.blend'))})
+scene = bpy.context.scene
+scene.render.engine = 'CUTE_NPR'
+scene.render.image_settings.file_format = 'PNG'
+scene.render.image_settings.color_mode = 'RGBA'
+
+# 1. Halftone Manga preset
+scene.cutenpr_settings.preset = 'halftone'
+scene.render.filepath = {repr(str(out_dir / 'suzanne_halftone.png'))}
+bpy.ops.render.render(write_still=True)
+
+# 2. Custom graph chaining Watercolor Wash + Stylized Bloom
+nt = bpy.data.node_groups.new('WcBloomGraph', 'CuteNPRRenderGraphTree')
+sh = nt.nodes.new('CuteNPRShadowsNode')
+lit = nt.nodes.new('CuteNPRLightingNode')
+wc = nt.nodes.new('CuteNPRCustomWGSL_watercolor_wash')
+ed = nt.nodes.new('CuteNPREdgeDetectNode')
+bl = nt.nodes.new('CuteNPRCustomWGSL_stylized_bloom')
+out = nt.nodes.new('CuteNPROutputNode')
+nt.links.new(sh.outputs['Shadow Atlas'], lit.inputs['Shadow Atlas'])
+nt.links.new(lit.outputs['Lit Color'], wc.inputs['Color'])
+nt.links.new(wc.outputs['Color'], ed.inputs['Color'])
+nt.links.new(ed.outputs['Color'], bl.inputs['Color'])
+nt.links.new(bl.outputs['Color'], out.inputs['Combined'])
+scene.cutenpr_settings.custom_graph = nt
+scene.cutenpr_settings.preset = 'custom'
+scene.render.filepath = {repr(str(out_dir / 'suzanne_wc_bloom.png'))}
+bpy.ops.render.render(write_still=True)
+
+addon.unregister()
+"""
+    _run_blender_expr(script)
+    ht = read_png_rgba(out_dir / "suzanne_halftone.png")
+    wc = read_png_rgba(out_dir / "suzanne_wc_bloom.png")
+    assert ht[..., :3].std() > 12.0, f"Halftone render looks flat (std={ht[..., :3].std():.2f})"
+    assert wc[..., :3].std() > 12.0, f"Watercolor+Bloom render looks flat (std={wc[..., :3].std():.2f})"
+    print(f"[EdgeCase] Halftone std={ht[..., :3].std():.2f}, Watercolor+Bloom std={wc[..., :3].std():.2f}")
+    print("[PASS] test_halftone_and_custom_wgsl_nodes")
+
+
 if __name__ == "__main__":
     test_daemon_odd_resolutions_cycle_and_resizes()
     test_daemon_bug_sweep_regressions()
     test_blender_scene_edge_cases()
     test_blender_bug_sweep_regressions()
     test_normal_roughness_metallic_maps()
+    test_halftone_and_custom_wgsl_nodes()

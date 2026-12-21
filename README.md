@@ -8,8 +8,9 @@
 - **Built-In Style Presets:**
   - **Anime Cel:** Crisp 2-band cel shading, specular/rim highlights, cast shadow tinting, and distance-compensated outlines.
   - **Ink & Hatch:** High-contrast ink shadows with triplanar + screen-space-compensated cross-hatching on warm paper.
-  - **Painterly:** 4-quadrant Kuwahara brush stylization with soft pigment edges.
-- **Visual Render Graph Editor (`CuteNPR Render Graph`):** Wire built-in passes (`Shadow Atlas`, `G-Buffer`, `NPR Lighting`, `Edge Detect`, `Stylize`, `Forward Alpha`, `Temporal AA`, `Render Output`) with custom `.wgsl` nodes and arbitrary AOVs routed directly to Blender's Compositor.
+  - **Painterly:** Depth-aware anisotropic 8-sector Kuwahara brush stylization with contour-aligned bristle grain.
+  - **Halftone Manga:** Rotated 45° anti-aliased comic screentone dots on warm newsprint with bold ink outlines.
+- **Visual Render Graph Editor (`CuteNPR Render Graph`):** Wire built-in passes (`Shadow Atlas`, `G-Buffer`, `NPR Lighting`, `Edge Detect`, `Stylize`, `Forward Alpha`, `Temporal AA`, `Render Output`) with custom `.wgsl` nodes (`toon_rim_hatch.wgsl`, `watercolor_wash.wgsl`, `stylized_bloom.wgsl`) and arbitrary AOVs routed directly to Blender's Compositor.
 - **WGSL Auto-Nodes & Live Hot-Reload:** Drop `.wgsl` files into `addon/shaders/custom/` using `// @node_name`, `// @category`, and `// @param` annotations to generate Blender node UI sliders automatically, with `naga` validation and non-crashing error banners.
 - **Hybrid Deferred + Forward Alpha + TAA:** Alpha-clipped cutouts in the G-Buffer, depth-sorted semi-transparent Forward Alpha pass, and YCoCg variance-clamped Temporal Anti-Aliasing driven by per-pixel motion vectors.
 

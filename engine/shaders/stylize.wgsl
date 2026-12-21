@@ -212,11 +212,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let ink_base = mix(paper * 0.92, rgb * 0.95, 0.45);
         rgb = ink_base * mix(1.0, hatch, params.strength);
     } else if params.mode == 3u && rev_z > 0.00001 {
-        let lum = dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
-        let p = vec2<f32>(coord) / max(params.scale, 2.0);
-        let cell = fract(p) - 0.5;
-        let dot_mask = step(length(cell), (1.0 - lum) * 0.55);
-        rgb = mix(rgb, rgb * 0.35, dot_mask * params.strength);
+        let sh = textureLoad(shadow_mask, coord, 0).z;
+        let base_lum = clamp(dot(rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
+        let tone = clamp(mix(base_lum * 0.45, 0.78 + base_lum * 0.22, smoothstep(0.08, 0.72, sh)), 0.0, 1.0);
+        let cell_px = max(params.scale, 3.0) * clamp(cam.resolution_info.y / 480.0, 0.75, 2.0);
+        let fc = vec2<f32>(coord);
+        let rot_p = vec2<f32>(fc.x * 0.70710678 - fc.y * 0.70710678, fc.x * 0.70710678 + fc.y * 0.70710678) / cell_px;
+        let dist = length(fract(rot_p) - 0.5);
+        let dot_r = clamp((0.82 - tone) * 0.62, 0.0, 0.46);
+        let aa = 1.1 / cell_px;
+        let dot_cov = (1.0 - smoothstep(dot_r - aa, dot_r + aa, dist)) * step(0.03, dot_r);
+        let paper = params.paper_tint.rgb * (0.985 + 0.015 * hash21(fc));
+        let base_tint = mix(paper, rgb * 1.05, 0.52);
+        let ink_col = vec3<f32>(0.08, 0.07, 0.11);
+        rgb = mix(base_tint, ink_col, dot_cov * params.strength * 0.85);
     } else {
         rgb = rgb * params.paper_tint.rgb;
     }
